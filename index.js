@@ -1,0 +1,755 @@
+/**
+ * Host half of the webhook trigger bundle.
+ *
+ * Receives webhook messages on its own HTTP listener and, for each accepted one,
+ * creates a one-shot Schedule task whose delivery opens a fresh Session carrying
+ * an instruction built from the payload. Sentry issue payloads become a
+ * `troubleshoot` run; any other payload is handed to the new Session as JSON.
+ *
+ * The listener is published through Cloudflare: a named tunnel when a tunnel
+ * token or token file is configured, otherwise an anonymous quick tunnel whose
+ * hostname changes on every launch.
+ *
+ * The webhook secret is never configuration: it is generated once and kept in a
+ * credential record, so a published bundle carries no secret and the value
+ * survives restarts.
+ */
+import { createServer } from 'node:http'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { accessSync, constants, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { resolve as resolvePath } from 'node:path'
+import z from '@deepseek-ai/schemastery'
+
+/** Services that must exist before this plugin activates. */
+export const inject = ['schedule', 'credentials']
+
+/** Package name, used as the owner scope of this plugin's credential records. */
+const OWNER = 'dsh-webhook-trigger'
+
+/** Credential record holding the webhook signing secret. */
+const SECRET_RECORD = `${OWNER}/webhook-secret`
+
+/** Largest webhook body accepted, in bytes. */
+const MAX_BODY_BYTES = 1024 * 1024
+
+/** How long a created one-shot task is watched for its delivery before cleanup gives up. */
+const CLEANUP_WINDOW_MS = 30 * 60 * 1000
+
+/** Delay between cleanup reads of one created task. */
+const CLEANUP_INTERVAL_MS = 30 * 1000
+
+/** Bounded relaunch attempts for a tunnel that exits or never becomes ready. */
+const MAX_TUNNEL_ATTEMPTS = 6
+
+/** Rolling output kept per tunnel attempt when looking for readiness. */
+const TUNNEL_OUTPUT_TAIL_BYTES = 8 * 1024
+
+/** Quick-tunnel hostname printed by `cloudflared tunnel --url`. */
+const TUNNEL_URL_PATTERN = /https:\/\/[a-z0-9][a-z0-9-]*\.trycloudflare\.com/i
+
+/** Directories searched for a bare command name, because a GUI-launched Host may hold a minimal PATH. */
+const BINARY_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/opt/homebrew/opt/cloudflared/bin', '/usr/bin']
+
+/** Cap on the raw payload quoted into a generic instruction. */
+const MAX_PROMPT_PAYLOAD_BYTES = 8000
+
+/** Row configuration; every field has a default so a published bundle needs no per-user edit to run. */
+export const Config = z.object({
+  host: z.string().default('127.0.0.1').description('监听地址，默认只监听本机'),
+  port: z.natural().max(65535).default(45871).description('监听端口'),
+  path: z.string().default('/webhook').description('webhook 路径'),
+  skills: z.array(z.string()).default(['troubleshoot']).description('新会话使用的技能，可多个'),
+  skill: z.string().default('').description('兼容旧配置：单个技能；skills 为空时用它'),
+  cwd: z.string().default('').description('新会话工作目录；留空用 Host 默认'),
+  agentPreset: z.string().default('').description('新会话的 agent preset；留空用默认'),
+  actions: z.array(z.string()).default([]).description('只接受这些 action；空表示全部'),
+  projects: z.array(z.string()).default([]).description('只接受这些项目；空表示全部'),
+  cooldownMinutes: z.natural().max(1440).default(30).description('同一 issue 的去重窗口（分钟）'),
+  extraInstruction: z.string().default('').description('附加到 prompt 末尾的要求'),
+  promptTemplate: z.string().default('').description('自定义 prompt 模板；留空用内置模板'),
+  tunnel: z.boolean().default(true).description('是否启动 cloudflared 隧道'),
+  cloudflared: z.string().default('cloudflared').description('cloudflared 可执行文件'),
+  tunnelToken: z.string().default('').description('named tunnel 的 token（也可用 tunnelTokenFile）'),
+  tunnelTokenFile: z.string().default('').description('保存 tunnel token 的文件路径'),
+  publicHostname: z.string().default('').description('named tunnel 的对外地址，如 https://hooks.example.com'),
+  secret: z.string().default('').description('高级：固定 webhook 密钥；留空则在凭据存储中生成'),
+})
+
+/** Resolve a bare command name to an executable path the Host can spawn. */
+function resolveBinary(command) {
+  if (command.includes('/')) return command
+  for (const dir of BINARY_DIRS) {
+    const candidate = `${dir}/${command}`
+    try {
+      accessSync(candidate, constants.X_OK)
+      return candidate
+    } catch {
+      // Try the next known directory.
+    }
+  }
+  return command
+}
+
+/** Read a non-empty trimmed string, or the fallback. */
+function asString(value, fallback) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback
+}
+
+/** Read an integer inside an inclusive range, or the fallback. */
+function asInteger(value, fallback, min, max) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) return fallback
+  if (value < min || value > max) return fallback
+  return value
+}
+
+/** Read an array of non-empty trimmed strings. */
+function asStringArray(value) {
+  if (!Array.isArray(value)) return []
+  return value.filter(item => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+}
+
+/** Expand `~` and make a configured path absolute. */
+function expandPath(value) {
+  if (value === '') return ''
+  const expanded = value.startsWith('~/') ? `${homedir()}${value.slice(1)}` : value
+  return resolvePath(expanded)
+}
+
+/** Collect the request body, rejecting bodies above the accepted size. */
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    let settled = false
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
+    request.on('data', (chunk) => {
+      if (settled) return
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) {
+        fail(Object.assign(new Error('Webhook body exceeds 1 MiB'), { statusCode: 413 }))
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    })
+    request.on('error', fail)
+  })
+}
+
+/**
+ * Heuristic for a request that did not pass through Cloudflare: a direct local
+ * caller has no edge headers, while tunneled traffic carries Cloudflare headers.
+ */
+const CLOUDFLARE_HEADERS = ['cf-ray', 'cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host']
+
+/** True when a request looks like it came straight from this machine. */
+function isLocalRequest(request) {
+  return !CLOUDFLARE_HEADERS.some(header => request.headers[header] !== undefined)
+}
+
+/** Verify a Sentry `sentry-hook-signature` HMAC-SHA256 header against the shared secret. */
+function hasValidSignature(secret, rawBody, header) {
+  if (typeof header !== 'string' || header === '') return false
+  const expected = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex')
+  const given = header.trim().toLowerCase()
+  if (given.length !== expected.length) return false
+  return timingSafeEqual(Buffer.from(given, 'utf8'), Buffer.from(expected, 'utf8'))
+}
+
+/** Extract the fields an instruction may use, without depending on one payload shape. */
+function pickIssue(payload) {
+  const body = payload !== null && typeof payload === 'object' ? payload : {}
+  const data = body.data !== null && typeof body.data === 'object' ? body.data : {}
+  const issue = data.issue !== null && typeof data.issue === 'object' ? data.issue : {}
+  const event = data.event !== null && typeof data.event === 'object' ? data.event : {}
+  const project = issue.project !== null && typeof issue.project === 'object' ? issue.project : {}
+  const issueId = issue.id ?? event.issue_id ?? body.issue_id ?? ''
+  const shortId = issue.shortId ?? issue.short_id ?? ''
+  return {
+    action: asString(body.action, ''),
+    issueId: String(issueId),
+    shortId: asString(shortId, ''),
+    title: asString(issue.title, ''),
+    culprit: asString(issue.culprit, ''),
+    url: asString(issue.permalink, asString(issue.web_url, asString(event.web_url, ''))),
+    project: asString(asString(project.slug, asString(project.name, '')), asString(data.project, '')),
+    environment: asString(event.environment, asString(issue.environment, '')),
+    level: asString(event.level, asString(issue.level, '')),
+  }
+}
+
+/** Readable text for a value interpolated into a prompt template. */
+function stringifyValue(value) {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return ''
+  }
+}
+
+/** Read a dotted path with optional `[n]` indices from the parsed payload. */
+function lookupPath(payload, path) {
+  let current = payload
+  for (const segment of path.split('.')) {
+    if (current === null || typeof current !== 'object') return undefined
+    const match = /^([^[\]]*)((?:\[\d+\])*)$/.exec(segment)
+    if (match === null) return undefined
+    const [, key = '', indices = ''] = match
+    if (key !== '') {
+      if (!Object.prototype.hasOwnProperty.call(current, key)) return undefined
+      current = current[key]
+    }
+    for (const index of indices.match(/\[\d+\]/g) ?? []) {
+      if (!Array.isArray(current)) return undefined
+      current = current[Number(index.slice(1, -1))]
+    }
+  }
+  return current
+}
+
+/** Quote the payload for a prompt, truncated to a readable size. */
+function quotePayload(payload, rawBody) {
+  let text = ''
+  try {
+    text = JSON.stringify(payload, null, 2) ?? ''
+  } catch {
+    text = rawBody
+  }
+  return text.length > MAX_PROMPT_PAYLOAD_BYTES
+    ? `${text.slice(0, MAX_PROMPT_PAYLOAD_BYTES)}\n…（内容过长，已截断）`
+    : text
+}
+
+/** Fill a user-supplied template, resolving named shorthands then dotted paths. */
+function renderTemplate(template, named, payload) {
+  return template.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (whole, name) => {
+    const key = name.trim()
+    if (Object.prototype.hasOwnProperty.call(named, key)) return named[key]
+    return stringifyValue(lookupPath(payload, key))
+  })
+}
+
+/** Placeholder names that carry webhook data rather than run-time facts. */
+const DATA_PLACEHOLDERS = new Set([
+  'action', 'issueId', 'shortId', 'title', 'culprit', 'url', 'project', 'environment', 'level', 'body',
+])
+
+/**
+ * Whether a template already injects webhook data itself. A template without such a
+ * placeholder is treated as plain instructions, so the raw payload is appended and the
+ * new Session can read the fields it needs.
+ */
+function templateUsesData(template) {
+  for (const match of template.matchAll(/\{\{\s*([^{}]+?)\s*\}\}/g)) {
+    const key = match[1].trim()
+    if (DATA_PLACEHOLDERS.has(key) || key.includes('.')) return true
+  }
+  return false
+}
+
+/** Build the instruction delivered to the new Session. */
+function buildPrompt(issue, options, rawBody, payload) {
+  if (options.promptTemplate !== '') {
+    const now = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' })
+    const rendered = renderTemplate(options.promptTemplate, {
+      action: issue.action,
+      issueId: issue.issueId,
+      shortId: issue.shortId,
+      title: issue.title,
+      culprit: issue.culprit,
+      url: issue.url,
+      project: issue.project,
+      environment: issue.environment,
+      level: issue.level,
+      skill: options.skills[0] ?? '',
+      skills: options.skills.join('、'),
+      now,
+      body: quotePayload(payload, rawBody),
+    }, payload)
+    if (rendered.trim() === '') {
+      return '收到一条 webhook 消息，但 promptTemplate 渲染后为空；请检查模板里的占位符是否存在于该 payload。'
+    }
+    if (templateUsesData(options.promptTemplate)) return rendered
+    return `${rendered}\n\n## webhook 原始内容\n\`\`\`json\n${quotePayload(payload, rawBody)}\n\`\`\``
+  }
+  const recognised = issue.issueId !== '' || issue.shortId !== '' || issue.title !== '' || issue.url !== ''
+  if (!recognised) {
+    const lines = [
+      '收到一条 webhook 消息，请先判断它要你做什么，再动手执行。',
+      '',
+      '## 消息',
+      `- action：${issue.action === '' ? '未提供' : issue.action}`,
+      `- 预设技能：${options.skills.join('、') || '（未配置）'}（若这条消息是线上告警，按这些技能做全链路排查）`,
+      '',
+      '## 原始内容',
+      '```json',
+      quotePayload(payload, rawBody),
+      '```',
+    ]
+    if (options.extraInstruction !== '') lines.push('', '## 附加要求', options.extraInstruction)
+    return lines.join('\n')
+  }
+  const lines = [
+    `使用 ${options.skills.join(' / ')} 技能排查这条 Sentry 告警。`,
+    '',
+    '## 告警',
+    `- 来源：Sentry webhook（action: ${issue.action === '' ? 'unknown' : issue.action}）`,
+  ]
+  if (issue.shortId !== '') lines.push(`- Issue：${issue.shortId}`)
+  if (issue.issueId !== '') lines.push(`- Issue ID：${issue.issueId}`)
+  if (issue.url !== '') lines.push(`- 链接：${issue.url}`)
+  if (issue.title !== '') lines.push(`- 标题：${issue.title}`)
+  if (issue.culprit !== '') lines.push(`- 位置：${issue.culprit}`)
+  if (issue.project !== '') lines.push(`- 项目：${issue.project}`)
+  if (issue.environment !== '') lines.push(`- 环境：${issue.environment}`)
+  if (issue.level !== '') lines.push(`- 级别：${issue.level}`)
+  lines.push(
+    '',
+    '## 要求',
+    `1. 依次加载 ${options.skills.join('、')} 技能，按它们的流程执行：优先读仓库根目录 .troubleshoot.yaml；未指定环境一律按 prod、北京时间。`,
+    '2. 从 Sentry 事件上下文反查 memberId / traceId，再并行查 Kibana 服务端日志、DaaS 埋点、SRE 链路日志，并对照当前仓库代码定位根因。',
+    '3. 按技能模板输出五段式报告：问题现状 / 关键时间线与证据 / 可能原因（含文件与行号）/ 解决方案 / 客服话术。',
+    '4. 证据不足就标注缺失环节与下一步核查建议，不要编造日志内容。',
+  )
+  if (options.extraInstruction !== '') lines.push('', '## 附加要求', options.extraInstruction)
+  return lines.join('\n')
+}
+
+/** Clamp a task title to the Schedule limit. */
+function asTaskTitle(issue) {
+  const label = issue.shortId !== '' ? issue.shortId : issue.title
+  const raw = `Webhook：${label === '' ? '未命名消息' : label}`
+  return [...raw].length <= 120 ? raw : [...raw].slice(0, 120).join('')
+}
+
+/** Normalize the validated row configuration into the values the listener uses. */
+function resolveOptions(config) {
+  const source = config !== null && typeof config === 'object' ? config : {}
+  const rawPath = asString(source.path, '/webhook')
+  return {
+    host: asString(source.host, '127.0.0.1'),
+    port: asInteger(source.port, 45871, 0, 65535),
+    path: rawPath.startsWith('/') ? rawPath : `/${rawPath}`,
+    secret: asString(source.secret, ''),
+    skills: (() => {
+      const list = [...new Set(asStringArray(source.skills))]
+      if (list.length > 0) return list
+      const legacy = asString(source.skill, '')
+      return legacy === '' ? ['troubleshoot'] : [legacy]
+    })(),
+    cwd: expandPath(asString(source.cwd, '')),
+    agentPreset: asString(source.agentPreset, ''),
+    actions: asStringArray(source.actions),
+    projects: asStringArray(source.projects),
+    cooldownMinutes: asInteger(source.cooldownMinutes, 30, 0, 1440),
+    extraInstruction: asString(source.extraInstruction, ''),
+    promptTemplate: asString(source.promptTemplate, ''),
+    tunnel: source.tunnel !== false,
+    cloudflared: asString(source.cloudflared, 'cloudflared'),
+    tunnelToken: asString(source.tunnelToken, ''),
+    tunnelTokenFile: expandPath(asString(source.tunnelTokenFile, '')),
+    publicHostname: asString(source.publicHostname, '').replace(/\/+$/, ''),
+  }
+}
+
+/**
+ * Receive webhook messages, publish the listener through Cloudflare, and open a
+ * new Session for each accepted message.
+ * @param ctx - Host plugin context.
+ * @param config - Validated row configuration.
+ */
+export function apply(ctx, config) {
+  const options = resolveOptions(config)
+  const recentAlerts = new Map()
+  const timers = new Set()
+  /** Runtime facts the health response and the configuration page report. */
+  const state = {
+    publicUrl: '',
+    tunnel: 'off',
+    tunnelMode: 'quick',
+    tunnelError: '',
+    tunnelAttempts: 0,
+    localUrl: '',
+    secret: '',
+    secretSource: 'none',
+    listening: false,
+    listenerError: '',
+  }
+  let tunnelChild = null
+  let disposed = false
+
+  const later = (work, delay) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer)
+      work()
+    }, delay)
+    if (typeof timer.unref === 'function') timer.unref()
+    timers.add(timer)
+    return timer
+  }
+
+  /**
+   * Resolve the webhook secret: a configured override, else the stored credential,
+   * else a freshly generated value written to the credential store so it survives restarts.
+   */
+  const resolveSecret = async () => {
+    if (options.secret !== '') {
+      state.secret = options.secret
+      state.secretSource = 'config'
+      return
+    }
+    try {
+      const record = await ctx.credentials.readRecord(SECRET_RECORD)
+      if (record !== undefined && record !== null && typeof record === 'object' && typeof record.key === 'string' && record.key !== '') {
+        state.secret = record.key
+        state.secretSource = 'credential'
+        return
+      }
+    } catch (error) {
+      ctx.logger.warn(`webhook-trigger: 读取凭据失败：${String(error)}`)
+    }
+    const generated = randomBytes(24).toString('base64url')
+    state.secret = generated
+    state.secretSource = 'generated'
+    try {
+      await ctx.credentials.modifyRecord(SECRET_RECORD, async () => ({ kind: 'api-key', key: generated }))
+    } catch (error) {
+      // Without persistence the value still works for this run; a restart rotates it.
+      ctx.logger.warn(`webhook-trigger: 无法保存 webhook 密钥到凭据存储：${String(error)}`)
+    }
+  }
+
+  /** Read the tunnel token from configuration, or from the file it names. */
+  const resolveTunnelToken = () => {
+    if (options.tunnelToken !== '') return options.tunnelToken
+    if (options.tunnelTokenFile === '') return ''
+    try {
+      return readFileSync(options.tunnelTokenFile, 'utf8').trim()
+    } catch (error) {
+      ctx.logger.warn(`webhook-trigger: 读取 tunnel token 文件失败 ${options.tunnelTokenFile}：${String(error)}`)
+      return ''
+    }
+  }
+
+  /** Forget alert keys whose cooldown elapsed. */
+  const pruneRecent = (now) => {
+    for (const [key, at] of recentAlerts) {
+      if (now - at > options.cooldownMinutes * 60 * 1000) recentAlerts.delete(key)
+    }
+  }
+
+  /** Delete one created task once its single delivery ended, keeping the task list clean. */
+  const cleanUpTask = (id, deadline) => {
+    if (disposed) return
+    const attempt = async () => {
+      if (disposed) return
+      try {
+        const view = await ctx.schedule.view({ id })
+        if (view !== null && typeof view === 'object' && view.status === 'ended') {
+          await ctx.schedule.edit({ id, action: 'delete' })
+          return
+        }
+        if (view !== null && typeof view === 'object' && view.code === 'schedule_not_found') return
+      } catch (error) {
+        ctx.logger.warn(`webhook-trigger: could not clean up task ${id}: ${String(error)}`)
+        return
+      }
+      if (Date.now() < deadline) later(attempt, CLEANUP_INTERVAL_MS)
+    }
+    later(attempt, CLEANUP_INTERVAL_MS)
+  }
+
+  /** Decide whether one message starts a conversation, and say why when it does not. */
+  const admit = (issue, payload, rawBody) => {
+    if (options.actions.length > 0 && !options.actions.includes(issue.action)) {
+      return { admitted: false, reason: `action "${issue.action}" not in the configured actions` }
+    }
+    if (options.projects.length > 0) {
+      const candidates = [issue.project, asString(payload?.data?.project?.slug, ''), asString(payload?.data?.project?.name, '')]
+        .filter(value => value !== '')
+      if (!candidates.some(value => options.projects.includes(value))) {
+        return { admitted: false, reason: `project "${issue.project}" not in the configured projects` }
+      }
+    }
+    let key = issue.issueId !== '' ? issue.issueId : `${issue.shortId}|${issue.title}`
+    if (issue.issueId === '' && issue.shortId === '' && issue.title === '') {
+      // 没有稳定身份的消息：用 body 摘要去重，避免把所有匿名消息都算成同一个 issue。
+      key = `body:${createHash('sha256').update(rawBody, 'utf8').digest('hex').slice(0, 16)}`
+    }
+    const now = Date.now()
+    pruneRecent(now)
+    if (options.cooldownMinutes > 0 && recentAlerts.has(key)) {
+      return { admitted: false, reason: `issue deduplicated within ${options.cooldownMinutes} minutes` }
+    }
+    if (options.cooldownMinutes > 0) recentAlerts.set(key, now)
+    return { admitted: true, reason: '' }
+  }
+
+  const respond = (response, statusCode, body) => {
+    if (response.headersSent) return
+    const text = JSON.stringify(body)
+    response.writeHead(statusCode, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(text),
+      'cache-control': 'no-store',
+    })
+    response.end(text)
+  }
+
+  /** Report the addresses, and the generated secret only to local callers. */
+  const health = (request) => {
+    const body = {
+      ok: true,
+      endpoint: options.path,
+      skills: options.skills,
+      localUrl: state.localUrl,
+      publicUrl: state.publicUrl,
+      tunnel: state.tunnel,
+      tunnelMode: state.tunnelMode,
+      tunnelError: state.tunnelError === '' ? undefined : state.tunnelError,
+      listening: state.listening,
+      listenerError: state.listenerError === '' ? undefined : state.listenerError,
+      secretSource: state.secretSource,
+    }
+    if (isLocalRequest(request) && state.secret !== '') body.secret = state.secret
+    return body
+  }
+
+  /** Stop the current tunnel process, if any. */
+  const stopTunnel = () => {
+    const child = tunnelChild
+    tunnelChild = null
+    if (child === null || child.exitCode !== null) return
+    try {
+      child.kill('SIGTERM')
+      later(() => {
+        if (child.exitCode === null) child.kill('SIGKILL')
+      }, 5000)
+    } catch (error) {
+      ctx.logger.warn(`webhook-trigger: could not stop cloudflared: ${String(error)}`)
+    }
+  }
+
+  /** Publish the loopback listener through Cloudflare and report the public address. */
+  const startTunnel = (port) => {
+    if (!options.tunnel || disposed) return
+    const token = resolveTunnelToken()
+    const named = token !== ''
+    state.tunnelMode = named ? 'named' : 'quick'
+    state.tunnel = 'starting'
+    state.tunnelError = ''
+    state.publicUrl = named && options.publicHostname !== '' ? `${options.publicHostname}${options.path}` : ''
+    state.tunnelAttempts += 1
+    const attempt = state.tunnelAttempts
+    if (named && options.publicHostname === '') {
+      ctx.logger.warn('webhook-trigger: 已配置 tunnel token 但没填 publicHostname，无法给出固定地址')
+    }
+    let output = ''
+    let child
+    try {
+      child = spawn(
+        resolveBinary(options.cloudflared),
+        named
+          ? ['tunnel', '--no-autoupdate', 'run', '--token', token]
+          : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+    } catch (error) {
+      state.tunnel = 'failed'
+      state.tunnelError = String(error)
+      ctx.logger.warn(`webhook-trigger: could not start cloudflared: ${String(error)}`)
+      return
+    }
+    tunnelChild = child
+    const announce = () => {
+      state.tunnel = 'running'
+      state.tunnelAttempts = 0
+      ctx.logger.info(`webhook-trigger: 公网地址 ${state.publicUrl} —— 填入发送方的 webhook URL`)
+      if (state.secretSource !== 'config' && state.secret !== '') {
+        ctx.logger.info(`webhook-trigger: 签名密钥 ${state.secret} —— 填入发送方的签名密钥`)
+      }
+    }
+    const scan = (chunk) => {
+      output += chunk.toString('utf8')
+      if (output.length > TUNNEL_OUTPUT_TAIL_BYTES) output = output.slice(-TUNNEL_OUTPUT_TAIL_BYTES)
+      if (state.tunnel === 'running') return
+      if (named) {
+        if (!/Registered tunnel connection|Connection .* registered/i.test(output)) return
+        if (state.publicUrl === '') return
+        announce()
+        return
+      }
+      const match = TUNNEL_URL_PATTERN.exec(output)
+      if (match === null || state.publicUrl !== '') return
+      state.publicUrl = `${match[0]}${options.path}`
+      announce()
+    }
+    child.stdout?.on('data', scan)
+    child.stderr?.on('data', scan)
+    child.on('error', (error) => {
+      state.tunnel = 'failed'
+      state.tunnelError = String(error)
+      ctx.logger.warn(`webhook-trigger: cloudflared 无法执行（${String(error)}）；安装：brew install cloudflared`)
+    })
+    child.on('exit', (code) => {
+      if (tunnelChild === child) tunnelChild = null
+      if (disposed) return
+      const lastLine = output.trim().split('\n').slice(-1)[0] ?? ''
+      state.tunnel = 'failed'
+      state.tunnelError = lastLine.slice(0, 300)
+      ctx.logger.warn(`webhook-trigger: cloudflared 退出（code ${String(code)}），${lastLine.slice(0, 200)}`)
+      if (/token is not valid|Unauthorized|invalid tunnel/i.test(output)) {
+        ctx.logger.warn('webhook-trigger: 隧道凭据被拒绝，停止重试；请更新 tunnel token')
+        return
+      }
+      if (attempt >= MAX_TUNNEL_ATTEMPTS) {
+        ctx.logger.warn(`webhook-trigger: 放弃公网隧道（已尝试 ${attempt} 次）；修好后重启插件`)
+        return
+      }
+      const delay = Math.min(60_000, 5000 * attempt)
+      ctx.logger.info(`webhook-trigger: ${Math.round(delay / 1000)} 秒后重试公网隧道`)
+      later(() => startTunnel(port), delay)
+    })
+  }
+
+  const handle = async (request, response) => {
+    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
+    if (url.pathname !== options.path) {
+      respond(response, 404, { ok: false, error: 'not_found' })
+      return
+    }
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      respond(response, 200, health(request))
+      return
+    }
+    if (request.method !== 'POST') {
+      response.setHeader('allow', 'GET, HEAD, POST')
+      respond(response, 405, { ok: false, error: 'method_not_allowed' })
+      return
+    }
+    // 轮换密钥：只允许本机请求 + 携带当前密钥。独立于 webhook 正文，避免依赖 configEditor / HMR。
+    if (url.searchParams.get('rotate') === '1') {
+      if (!isLocalRequest(request)) {
+        respond(response, 403, { ok: false, error: 'forbidden' })
+        return
+      }
+      if (state.secret === '' || url.searchParams.get('token') !== state.secret) {
+        respond(response, 401, { ok: false, error: 'unauthorized' })
+        return
+      }
+      const generated = randomBytes(24).toString('base64url')
+      try {
+        await ctx.credentials.modifyRecord(SECRET_RECORD, async () => ({ kind: 'api-key', key: generated }))
+      } catch (error) {
+        ctx.logger.warn(`webhook-trigger: 无法保存轮换后的密钥：${String(error)}`)
+      }
+      state.secret = generated
+      state.secretSource = 'generated'
+      ctx.logger.info('webhook-trigger: webhook 密钥已轮换')
+      respond(response, 200, { ok: true, rotated: true, secret: generated })
+      return
+    }
+    let rawBody
+    try {
+      rawBody = await readBody(request)
+    } catch (error) {
+      respond(response, error?.statusCode === 413 ? 413 : 400, { ok: false, error: 'unreadable_body' })
+      return
+    }
+    if (state.secret !== '') {
+      const signature = request.headers['sentry-hook-signature']
+      const token = url.searchParams.get('token')
+      if (!hasValidSignature(state.secret, rawBody, signature) && token !== state.secret) {
+        ctx.logger.warn('webhook-trigger: rejected a webhook with an invalid secret')
+        respond(response, 401, { ok: false, error: 'unauthorized' })
+        return
+      }
+    }
+    let payload
+    try {
+      payload = JSON.parse(rawBody)
+    } catch {
+      respond(response, 400, { ok: false, error: 'invalid_json' })
+      return
+    }
+    const issue = pickIssue(payload)
+    const decision = admit(issue, payload, rawBody)
+    if (!decision.admitted) {
+      ctx.logger.info(`webhook-trigger: ignored message (${decision.reason})`)
+      respond(response, 202, { ok: true, started: false, reason: decision.reason })
+      return
+    }
+    try {
+      const target = { kind: 'new_once' }
+      const create = {}
+      if (options.cwd !== '') create.cwd = options.cwd
+      if (options.agentPreset !== '') create.agentPreset = options.agentPreset
+      if (Object.keys(create).length > 0) target.create = create
+      const entry = await ctx.schedule.create({
+        title: asTaskTitle(issue),
+        prompt: buildPrompt(issue, options, rawBody, payload),
+        timing: { kind: 'after', after_seconds: 1 },
+        target,
+      })
+      const id = entry !== null && typeof entry === 'object' ? entry.id : undefined
+      if (typeof id === 'string' && id !== '') cleanUpTask(id, Date.now() + CLEANUP_WINDOW_MS)
+      const sessionId = entry !== null && typeof entry === 'object'
+        && entry.target !== null && typeof entry.target === 'object'
+        ? entry.target.sessionId
+        : undefined
+      ctx.logger.info(`webhook-trigger: started Session ${String(sessionId)} for issue ${issue.issueId}`)
+      respond(response, 202, { ok: true, started: true, scheduleId: id, sessionId })
+    } catch (error) {
+      ctx.logger.warn(`webhook-trigger: could not start a conversation: ${String(error)}`)
+      respond(response, 500, { ok: false, error: 'start_failed' })
+    }
+  }
+
+  const server = createServer((request, response) => {
+    handle(request, response).catch((error) => {
+      ctx.logger.warn(`webhook-trigger: request failed: ${String(error)}`)
+      respond(response, 500, { ok: false, error: 'internal_error' })
+    })
+  })
+
+  ctx.effect(async () => {
+    // 先拿到密钥再监听，避免启动窗口里 state.secret 还是空、鉴权被跳过。
+    await resolveSecret()
+    server.on('error', (error) => {
+      state.listening = false
+      state.listenerError = String(error)
+      ctx.logger.warn(`webhook-trigger: listener error on ${options.host}:${options.port}: ${String(error)}`)
+    })
+    server.listen(options.port, options.host, () => {
+      const address = server.address()
+      const port = address !== null && typeof address === 'object' ? address.port : options.port
+      state.listening = true
+      state.listenerError = ''
+      state.localUrl = `http://${options.host}:${port}${options.path}`
+      ctx.logger.info(`webhook-trigger: listening on ${state.localUrl} (skills ${options.skills.join(',')}, cwd ${options.cwd === '' ? 'Host default' : options.cwd})`)
+      if (options.tunnel) startTunnel(port)
+    })
+    return () => {
+      disposed = true
+      // 先停隧道（会往 timers 里排一个 SIGKILL 兜底），再统一清空，避免留下悬空定时器。
+      stopTunnel()
+      for (const timer of timers) clearTimeout(timer)
+      timers.clear()
+      server.close()
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+    }
+  })
+}

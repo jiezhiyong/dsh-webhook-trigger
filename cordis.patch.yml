@@ -1,0 +1,7 @@
+## 发布用默认值：这里只放对所有安装者都成立的值。
+## 每个安装者自己的 cwd / 隧道凭据 / 固定域名写在他自己 profile 的
+## cordis.patch.yml 覆盖层里（同一个 id `webhook-trigger`），不会进这个包。
+## webhook 签名密钥不进配置：首次运行自动生成并保存到凭据存储。
+- insert:
+    - id: webhook-trigger
+      name: dsh-webhook-trigger

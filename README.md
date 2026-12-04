@@ -1,0 +1,82 @@
+# dsh-webhook-trigger
+
+接收 webhook 消息，并为每条通过过滤的消息**自动开一个新会话**去处理。
+
+- Sentry 告警 → 按 `troubleshoot` 技能做全链路排查
+- 其他 payload → 把原始 JSON 交给新会话自行判断
+
+默认用 `cloudflared` 把本地端点发布成一个公网地址，接收方（Sentry、GitHub、任意服务）直接往里 POST 即可。
+
+## 安装
+
+通过插件市场和 Plugins 页安装：
+
+1. 在 **发现** 里找到 `dsh-webhook-trigger`，安装
+2. 或本地目录安装：Plugins → Add plugin → 填绝对路径
+
+CLI 等价写法：`dsh plugin add <spec>`。
+
+## 配置
+
+配置分两层：包里只有默认值，你自己的值写在 profile 覆盖层（`~/.dsh/profiles/<profile>/cordis.patch.yml`），或在 **Plugins → dsh-webhook-trigger → 该行 → 配置** 的表单里改。
+
+```yaml
+- id: webhook-trigger
+  name: dsh-webhook-trigger
+  config:
+    cwd: /path/to/your/repo          # 新会话的工作目录
+    skills: [troubleshoot, sentry-fix-issues]   # 新会话依次加载的技能，可多个
+    publicHostname: https://hooks.example.com   # 可选：固定域名
+    tunnelTokenFile: ~/.cloudflared/dsh-webhook.token  # 可选：named tunnel 的 token 文件
+    promptTemplate: |
+      从 webhook 里取出 sentry issue id，使用 {{skill}} 技能排查问题
+```
+
+`promptTemplate` 占位符：`{{title}} {{url}} {{issueId}} {{shortId}} {{culprit}} {{project}} {{environment}} {{level}} {{action}} {{skills}} {{skill}} {{now}} {{body}}`，也支持任意字段路径 `{{data.issue.title}}`、`{{data.events[0].message}}`。`{{skills}}` 是逗号列表渲染出的全部技能，`{{skill}}` 是其中第一个。
+
+**模板可以只写指令**：没有引用任何数据占位符（`title`/`url`/`issueId`/`body` 或带点的字段路径）时，插件会自动把 webhook 原始 JSON 附在末尾，模型自己从里面取字段；引用了占位符就按你写的来，不再重复贴 payload。
+
+配置页里的技能字段是一行输入，**用逗号分隔可以填多个**（如 `troubleshoot, sentry-fix-issues`），保存后会存成数组。
+
+## 拿到地址和密钥
+
+插件启动后会起隧道并把地址写进日志，也可以直接查询本机端点：
+
+```bash
+curl -s http://127.0.0.1:45871/webhook | python3 -m json.tool
+```
+
+返回里的 `publicUrl` 填到发送方，`secret` 填到发送方的签名密钥（或直接用 `?token=<secret>`）。**`secret` 只在本机直接访问时返回**——经 Cloudflare 隧道（带 `cf-*` 头）的请求拿不到它；它也会在启动日志里打一行。
+
+轮换密钥（只允许本机 + 当前密钥）：
+
+```bash
+curl -s -X POST "http://127.0.0.1:45871/webhook?rotate=1&token=<当前secret>" | python3 -m json.tool
+```
+
+**签名密钥不进配置文件**：首次运行自动生成，保存在 DSH 凭据存储里，重启后不变。
+
+## 固定域名（可选）
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create dsh-webhook
+cloudflared tunnel route dns dsh-webhook hooks.example.com
+cloudflared tunnel token dsh-webhook > ~/.cloudflared/dsh-webhook.token
+chmod 600 ~/.cloudflared/dsh-webhook.token
+```
+
+在 Cloudflare 后台把该隧道的 Public Hostname 指到 `http://127.0.0.1:45871`，再在配置里填 `publicHostname` 和 `tunnelTokenFile`。
+
+不配置隧道 token 时用匿名 quick tunnel：地址每次启动都会变（形如 `https://xxx.trycloudflare.com`）。
+
+## 网络与进程行为
+
+- 监听 `127.0.0.1:45871`（可配），只接受 `GET`（健康信息）与 `POST`（webhook）
+- 启动一个 `cloudflared` 子进程做隧道，插件停用时一并结束
+- 每条被接受的消息会创建一次模型会话，消耗 token；重复的 issue 在 `cooldownMinutes`（默认 30 分钟）内只处理一次
+- Host 未运行时到达的消息不会被接收
+
+## 许可
+
+MIT
