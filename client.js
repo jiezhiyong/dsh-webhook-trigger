@@ -131,7 +131,7 @@ window.__ModuleLoader__.load({
         }
         try {
           const acceptedWrite = await form.mutate(ops, form.state.revision)
-          setMessage(acceptedWrite ? '已保存；插件会用新配置重启。' : 'Host 拒绝了这次写入，请重试。')
+          setMessage(acceptedWrite ? '已保存，立即生效（隧道相关改动会在几秒内重连）。' : 'Host 拒绝了这次写入，请重试。')
           if (acceptedWrite) setDraft({})
         } catch (error) {
           setMessage(`保存失败：${String(error)}`)

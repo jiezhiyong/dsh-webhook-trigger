@@ -59,21 +59,21 @@ const MAX_PROMPT_PAYLOAD_BYTES = 8000
 export const Config = z.object({
   host: z.string().default('127.0.0.1').description('监听地址，默认只监听本机'),
   port: z.natural().max(65535).default(45871).description('监听端口'),
-  path: z.string().default('/webhook').description('webhook 路径'),
-  skills: z.array(z.string()).default(['troubleshoot']).description('新会话使用的技能，可多个'),
-  skill: z.string().default('').description('兼容旧配置：单个技能；skills 为空时用它'),
-  cwd: z.string().default('').description('新会话工作目录；留空用 Host 默认'),
-  agentPreset: z.string().default('').description('新会话的 agent preset；留空用默认'),
-  actions: z.array(z.string()).default([]).description('只接受这些 action；空表示全部'),
-  projects: z.array(z.string()).default([]).description('只接受这些项目；空表示全部'),
-  cooldownMinutes: z.natural().max(1440).default(30).description('同一 issue 的去重窗口（分钟）'),
-  extraInstruction: z.string().default('').description('附加到 prompt 末尾的要求'),
-  promptTemplate: z.string().default('').description('自定义 prompt 模板；留空用内置模板'),
-  tunnel: z.boolean().default(true).description('是否启动 cloudflared 隧道'),
-  cloudflared: z.string().default('cloudflared').description('cloudflared 可执行文件'),
+  path: z.string().default('/webhook').volatile().description('webhook 路径'),
+  skills: z.array(z.string()).default(['troubleshoot']).volatile().description('新会话使用的技能，可多个'),
+  skill: z.string().default('').volatile().description('兼容旧配置：单个技能；skills 为空时用它'),
+  cwd: z.string().default('').volatile().description('新会话工作目录；留空用 Host 默认'),
+  agentPreset: z.string().default('').volatile().description('新会话的 agent preset；留空用默认'),
+  actions: z.array(z.string()).default([]).volatile().description('只接受这些 action；空表示全部'),
+  projects: z.array(z.string()).default([]).volatile().description('只接受这些项目；空表示全部'),
+  cooldownMinutes: z.natural().max(1440).default(30).volatile().description('同一 issue 的去重窗口（分钟）'),
+  extraInstruction: z.string().default('').volatile().description('附加到 prompt 末尾的要求'),
+  promptTemplate: z.string().default('').volatile().description('自定义 prompt 模板；留空用内置模板'),
+  tunnel: z.boolean().default(true).volatile().description('是否启动 cloudflared 隧道'),
+  cloudflared: z.string().default('cloudflared').volatile().description('cloudflared 可执行文件'),
   tunnelToken: z.string().default('').description('named tunnel 的 token（也可用 tunnelTokenFile）'),
-  tunnelTokenFile: z.string().default('').description('保存 tunnel token 的文件路径'),
-  publicHostname: z.string().default('').description('named tunnel 的对外地址，如 https://hooks.example.com'),
+  tunnelTokenFile: z.string().default('').volatile().description('保存 tunnel token 的文件路径'),
+  publicHostname: z.string().default('').volatile().description('named tunnel 的对外地址，如 https://hooks.example.com'),
   secret: z.string().default('').description('高级：固定 webhook 密钥；留空则在凭据存储中生成'),
 })
 
@@ -93,6 +93,16 @@ function resolveBinary(command) {
     }
   }
   return command
+}
+
+/** Read a config field, resolving a Loader volatile reference when one is supplied. */
+function readConfigValue(config, name, fallback) {
+  const holder = config !== null && typeof config === 'object' ? config[name] : undefined
+  if (holder !== null && typeof holder === 'object' && typeof holder.get === 'function') {
+    const value = holder.get()
+    return value === undefined ? fallback : value
+  }
+  return holder === undefined ? fallback : holder
 }
 
 /** Read a non-empty trimmed string, or the fallback. */
@@ -340,31 +350,31 @@ function asTaskTitle(issue) {
 
 /** Normalize the validated row configuration into the values the listener uses. */
 function resolveOptions(config) {
-  const source = config !== null && typeof config === 'object' ? config : {}
-  const rawPath = asString(source.path, '/webhook')
+  const read = (name, fallback) => readConfigValue(config, name, fallback)
+  const rawPath = asString(read('path'), '/webhook')
   return {
-    host: asString(source.host, '127.0.0.1'),
-    port: asInteger(source.port, 45871, 0, 65535),
+    host: asString(read('host'), '127.0.0.1'),
+    port: asInteger(read('port'), 45871, 0, 65535),
     path: rawPath.startsWith('/') ? rawPath : `/${rawPath}`,
-    secret: asString(source.secret, ''),
+    secret: asString(read('secret'), ''),
     skills: (() => {
-      const list = [...new Set(asStringArray(source.skills))]
+      const list = [...new Set(asStringArray(read('skills')))]
       if (list.length > 0) return list
-      const legacy = asString(source.skill, '')
+      const legacy = asString(read('skill'), '')
       return legacy === '' ? ['troubleshoot'] : [legacy]
     })(),
-    cwd: expandPath(asString(source.cwd, '')),
-    agentPreset: asString(source.agentPreset, ''),
-    actions: asStringArray(source.actions),
-    projects: asStringArray(source.projects),
-    cooldownMinutes: asInteger(source.cooldownMinutes, 30, 0, 1440),
-    extraInstruction: asString(source.extraInstruction, ''),
-    promptTemplate: asString(source.promptTemplate, ''),
-    tunnel: source.tunnel !== false,
-    cloudflared: asString(source.cloudflared, 'cloudflared'),
-    tunnelToken: asString(source.tunnelToken, ''),
-    tunnelTokenFile: expandPath(asString(source.tunnelTokenFile, '')),
-    publicHostname: asString(source.publicHostname, '').replace(/\/+$/, ''),
+    cwd: expandPath(asString(read('cwd'), '')),
+    agentPreset: asString(read('agentPreset'), ''),
+    actions: asStringArray(read('actions')),
+    projects: asStringArray(read('projects')),
+    cooldownMinutes: asInteger(read('cooldownMinutes'), 30, 0, 1440),
+    extraInstruction: asString(read('extraInstruction'), ''),
+    promptTemplate: asString(read('promptTemplate'), ''),
+    tunnel: read('tunnel') !== false,
+    cloudflared: asString(read('cloudflared'), 'cloudflared'),
+    tunnelToken: asString(read('tunnelToken'), ''),
+    tunnelTokenFile: expandPath(asString(read('tunnelTokenFile'), '')),
+    publicHostname: asString(read('publicHostname'), '').replace(/\/+$/, ''),
   }
 }
 
@@ -376,6 +386,9 @@ function resolveOptions(config) {
  */
 export function apply(ctx, config) {
   const options = resolveOptions(config)
+  // Volatile fields update in place without restarting the plugin, so request paths
+  // read them fresh instead of reusing the activation-time snapshot.
+  const live = () => resolveOptions(config)
   const recentAlerts = new Map()
   const timers = new Set()
   /** Runtime facts the health response and the configuration page report. */
@@ -393,6 +406,8 @@ export function apply(ctx, config) {
   }
   let tunnelChild = null
   let disposed = false
+  let boundPort = 0
+  let tunnelSignature = ''
 
   const later = (work, delay) => {
     const timer = setTimeout(() => {
@@ -438,19 +453,20 @@ export function apply(ctx, config) {
   /** Read the tunnel token from configuration, or from the file it names. */
   const resolveTunnelToken = () => {
     if (options.tunnelToken !== '') return options.tunnelToken
-    if (options.tunnelTokenFile === '') return ''
+    const file = live().tunnelTokenFile
+    if (file === '') return ''
     try {
-      return readFileSync(options.tunnelTokenFile, 'utf8').trim()
+      return readFileSync(file, 'utf8').trim()
     } catch (error) {
-      ctx.logger.warn(`webhook-trigger: 读取 tunnel token 文件失败 ${options.tunnelTokenFile}：${String(error)}`)
+      ctx.logger.warn(`webhook-trigger: 读取 tunnel token 文件失败 ${file}：${String(error)}`)
       return ''
     }
   }
 
   /** Forget alert keys whose cooldown elapsed. */
-  const pruneRecent = (now) => {
+  const pruneRecent = (now, cooldownMinutes) => {
     for (const [key, at] of recentAlerts) {
-      if (now - at > options.cooldownMinutes * 60 * 1000) recentAlerts.delete(key)
+      if (now - at > cooldownMinutes * 60 * 1000) recentAlerts.delete(key)
     }
   }
 
@@ -477,13 +493,14 @@ export function apply(ctx, config) {
 
   /** Decide whether one message starts a conversation, and say why when it does not. */
   const admit = (issue, payload, rawBody) => {
-    if (options.actions.length > 0 && !options.actions.includes(issue.action)) {
+    const current = live()
+    if (current.actions.length > 0 && !current.actions.includes(issue.action)) {
       return { admitted: false, reason: `action "${issue.action}" not in the configured actions` }
     }
-    if (options.projects.length > 0) {
+    if (current.projects.length > 0) {
       const candidates = [issue.project, asString(payload?.data?.project?.slug, ''), asString(payload?.data?.project?.name, '')]
         .filter(value => value !== '')
-      if (!candidates.some(value => options.projects.includes(value))) {
+      if (!candidates.some(value => current.projects.includes(value))) {
         return { admitted: false, reason: `project "${issue.project}" not in the configured projects` }
       }
     }
@@ -493,11 +510,11 @@ export function apply(ctx, config) {
       key = `body:${createHash('sha256').update(rawBody, 'utf8').digest('hex').slice(0, 16)}`
     }
     const now = Date.now()
-    pruneRecent(now)
-    if (options.cooldownMinutes > 0 && recentAlerts.has(key)) {
-      return { admitted: false, reason: `issue deduplicated within ${options.cooldownMinutes} minutes` }
+    pruneRecent(now, current.cooldownMinutes)
+    if (current.cooldownMinutes > 0 && recentAlerts.has(key)) {
+      return { admitted: false, reason: `issue deduplicated within ${current.cooldownMinutes} minutes` }
     }
-    if (options.cooldownMinutes > 0) recentAlerts.set(key, now)
+    if (current.cooldownMinutes > 0) recentAlerts.set(key, now)
     return { admitted: true, reason: '' }
   }
 
@@ -514,12 +531,16 @@ export function apply(ctx, config) {
 
   /** Report the addresses, and the generated secret only to local callers. */
   const health = (request) => {
+    const current = live()
+    const publicUrl = state.tunnelMode === 'named' && current.publicHostname !== ''
+      ? `${current.publicHostname}${current.path}`
+      : state.publicUrl
     const body = {
       ok: true,
-      endpoint: options.path,
-      skills: options.skills,
+      endpoint: current.path,
+      skills: current.skills,
       localUrl: state.localUrl,
-      publicUrl: state.publicUrl,
+      publicUrl,
       tunnel: state.tunnel,
       tunnelMode: state.tunnelMode,
       tunnelError: state.tunnelError === '' ? undefined : state.tunnelError,
@@ -547,17 +568,24 @@ export function apply(ctx, config) {
   }
 
   /** Publish the loopback listener through Cloudflare and report the public address. */
+  /** Tunnel-relevant configuration; a change here means cloudflared must reconnect. */
+  const tunnelSignatureOf = (current, token) => JSON.stringify([
+    current.tunnel, current.cloudflared, current.publicHostname, current.tunnelTokenFile, token !== '',
+  ])
+
   const startTunnel = (port) => {
-    if (!options.tunnel || disposed) return
+    const current = live()
+    if (!current.tunnel || disposed) return
     const token = resolveTunnelToken()
+    tunnelSignature = tunnelSignatureOf(current, token)
     const named = token !== ''
     state.tunnelMode = named ? 'named' : 'quick'
     state.tunnel = 'starting'
     state.tunnelError = ''
-    state.publicUrl = named && options.publicHostname !== '' ? `${options.publicHostname}${options.path}` : ''
+    state.publicUrl = named && current.publicHostname !== '' ? `${current.publicHostname}${current.path}` : ''
     state.tunnelAttempts += 1
     const attempt = state.tunnelAttempts
-    if (named && options.publicHostname === '') {
+    if (named && current.publicHostname === '') {
       ctx.logger.warn('webhook-trigger: 已配置 tunnel token 但没填 publicHostname，无法给出固定地址')
     }
     let output = ''
@@ -566,7 +594,7 @@ export function apply(ctx, config) {
       // Spawns the locally-installed `cloudflared` with a fixed argument vector (no
       // shell, no command built from webhook input), only to publish this loopback listener.
       child = spawn(
-        resolveBinary(options.cloudflared),
+        resolveBinary(current.cloudflared),
         named
           ? ['tunnel', '--no-autoupdate', 'run', '--token', token]
           : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`],
@@ -599,7 +627,7 @@ export function apply(ctx, config) {
       }
       const match = TUNNEL_URL_PATTERN.exec(output)
       if (match === null || state.publicUrl !== '') return
-      state.publicUrl = `${match[0]}${options.path}`
+      state.publicUrl = `${match[0]}${current.path}`
       announce()
     }
     child.stdout?.on('data', scan)
@@ -632,7 +660,7 @@ export function apply(ctx, config) {
 
   const handle = async (request, response) => {
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
-    if (url.pathname !== options.path) {
+    if (url.pathname !== live().path) {
       respond(response, 404, { ok: false, error: 'not_found' })
       return
     }
@@ -698,14 +726,15 @@ export function apply(ctx, config) {
       return
     }
     try {
+      const current = live()
       const target = { kind: 'new_once' }
       const create = {}
-      if (options.cwd !== '') create.cwd = options.cwd
-      if (options.agentPreset !== '') create.agentPreset = options.agentPreset
+      if (current.cwd !== '') create.cwd = current.cwd
+      if (current.agentPreset !== '') create.agentPreset = current.agentPreset
       if (Object.keys(create).length > 0) target.create = create
       const entry = await ctx.schedule.create({
         title: asTaskTitle(issue),
-        prompt: buildPrompt(issue, options, rawBody, payload),
+        prompt: buildPrompt(issue, live(), rawBody, payload),
         timing: { kind: 'after', after_seconds: 1 },
         target,
       })
@@ -730,6 +759,17 @@ export function apply(ctx, config) {
     })
   })
 
+  // This bundle ships its own row configuration page, so suppress the generated Settings form.
+  ctx.inject(['settings'], (child) => {
+    child.effect(() => {
+      try {
+        child.settings.configure({ auto: false }, ctx.fiber)
+      } catch (error) {
+        ctx.logger.warn(`webhook-trigger: 关闭自动设置页失败：${String(error)}`)
+      }
+    })
+  })
+
   ctx.effect(async () => {
     // 先拿到密钥再监听，避免启动窗口里 state.secret 还是空、鉴权被跳过。
     await resolveSecret()
@@ -743,10 +783,35 @@ export function apply(ctx, config) {
       const port = address !== null && typeof address === 'object' ? address.port : options.port
       state.listening = true
       state.listenerError = ''
-      state.localUrl = `http://${options.host}:${port}${options.path}`
-      ctx.logger.info(`webhook-trigger: listening on ${state.localUrl} (skills ${options.skills.join(',')}, cwd ${options.cwd === '' ? 'Host default' : options.cwd})`)
-      if (options.tunnel) startTunnel(port)
+      state.localUrl = `http://${options.host}:${port}${live().path}`
+      const startup = live()
+      ctx.logger.info(`webhook-trigger: listening on ${state.localUrl} (skills ${startup.skills.join(',')}, cwd ${startup.cwd === '' ? 'Host default' : startup.cwd})`)
+      if (startup.tunnel) startTunnel(port)
+      boundPort = port
     })
+    // Volatile fields update in place; the tunnel cannot follow that without a reconnect.
+    const reconcileTunnel = () => {
+      if (disposed || boundPort === 0) return
+      const current = live()
+      if (!current.tunnel) {
+        if (tunnelChild !== null) stopTunnel()
+        if (state.tunnel !== 'off') {
+          state.tunnel = 'off'
+          state.publicUrl = ''
+        }
+        return
+      }
+      if (state.tunnel === 'starting') return
+      const token = resolveTunnelToken()
+      if (tunnelSignatureOf(current, token) === tunnelSignature) return
+      ctx.logger.info('webhook-trigger: 隧道配置已变化，重连 cloudflared')
+      stopTunnel()
+      startTunnel(boundPort)
+    }
+    const reconcileTimer = setInterval(reconcileTunnel, 5000)
+    if (typeof reconcileTimer.unref === 'function') reconcileTimer.unref()
+    timers.add(reconcileTimer)
+
     return () => {
       disposed = true
       // 先停隧道（会往 timers 里排一个 SIGKILL 兜底），再统一清空，避免留下悬空定时器。
