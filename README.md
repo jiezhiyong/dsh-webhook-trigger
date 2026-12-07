@@ -28,7 +28,7 @@ CLI 等价写法：`dsh plugin add <spec>`。
     cwd: /path/to/your/repo          # 新会话的工作区（目录）
     skills: [troubleshoot, sentry-fix-issues]   # 新会话依次加载的技能，可多个
     publicHostname: https://hooks.example.com   # 可选：固定域名
-    tunnelTokenFile: ~/.cloudflared/dsh-webhook.token  # 可选：named tunnel 的 token 文件
+    tunnelName: dsh-webhook                     # 可选：填隧道名，插件自己取 token
     promptTemplate: |
       从 webhook 里取出 sentry issue id，使用 {{skills}} 技能排查问题
 ```
@@ -65,11 +65,16 @@ curl -s -X POST "http://127.0.0.1:45871/webhook?rotate=1&token=<当前secret>" |
 cloudflared tunnel login
 cloudflared tunnel create dsh-webhook
 cloudflared tunnel route dns dsh-webhook hooks.example.com
-cloudflared tunnel token dsh-webhook > ~/.cloudflared/dsh-webhook.token   # cloudflared 只打印到终端，需要自己重定向
-chmod 600 ~/.cloudflared/dsh-webhook.token
 ```
 
-在 Cloudflare 后台把该隧道的 Public Hostname 指到 `http://127.0.0.1:45871`，再在配置里填 `publicHostname` 和 `tunnelTokenFile`。
+在 Cloudflare 后台把该隧道的 Public Hostname 指到 `http://127.0.0.1:45871`，然后配置里只填两项：
+
+```yaml
+tunnelName: dsh-webhook                  # 隧道名，不是域名
+publicHostname: https://hooks.example.com
+```
+
+插件启动时会自己执行 `cloudflared tunnel token dsh-webhook`，把结果写到 `~/.cloudflared/dsh-webhook.token`（权限 600），**不需要你手动重定向**。想换存放位置再填 `tunnelTokenFile`。
 
 不配置隧道 token 时用匿名 quick tunnel：地址每次启动都会变（形如 `https://xxx.trycloudflare.com`）。
 

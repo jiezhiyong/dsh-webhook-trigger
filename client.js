@@ -18,7 +18,8 @@ window.__ModuleLoader__.load({
     const TEXT_FIELDS = [
       { key: 'skills', label: '技能 (skills)', hint: '逗号分隔可多选，例如 troubleshoot, sentry-fix-issues；新会话会依次加载。' },
       { key: 'publicHostname', label: '固定域名 (publicHostname)', hint: 'named tunnel 的对外地址，例如 https://hooks.example.com；留空则用随机 trycloudflare 域名。' },
-      { key: 'tunnelTokenFile', label: '隧道 token 文件 (tunnelTokenFile)', hint: 'cloudflared 只会把 token 打印到终端，不会自己写文件；需要自己重定向：cloudflared tunnel token <隧道名> > ~/.cloudflared/dsh-webhook.token' },
+      { key: 'tunnelName', label: '隧道名 (tunnelName)', hint: '填 cloudflared tunnel list 里的 NAME，例如 dsh-webhook。插件会自己执行 cloudflared tunnel token 取回凭据并写盘，不需要你手动重定向。' },
+      { key: 'tunnelTokenFile', label: 'token 存放路径 (tunnelTokenFile)', hint: '留空则用 ~/.cloudflared/<隧道名>.token；一般不用填。' },
       { key: 'path', label: '路径 (path)', hint: 'webhook 接收路径，默认 /webhook。' },
     ]
 

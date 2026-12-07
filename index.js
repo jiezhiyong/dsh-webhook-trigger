@@ -17,9 +17,9 @@
 import { createServer } from 'node:http'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { accessSync, constants, readFileSync } from 'node:fs'
+import { accessSync, constants, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { resolve as resolvePath } from 'node:path'
+import { dirname, resolve as resolvePath } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 
 /** Services that must exist before this plugin activates. */
@@ -81,7 +81,8 @@ export const Config = z.object({
   tunnel: z.boolean().default(true).volatile().description('是否启动 cloudflared 隧道'),
   cloudflared: z.string().default('cloudflared').volatile().description('cloudflared 可执行文件'),
   tunnelToken: z.string().default('').description('named tunnel 的 token（也可用 tunnelTokenFile）'),
-  tunnelTokenFile: z.string().default('').volatile().description('保存 tunnel token 的文件路径'),
+  tunnelName: z.string().default('').volatile().description('隧道名：填了插件就自己取 token，无需手动重定向'),
+  tunnelTokenFile: z.string().default('').volatile().description('保存 tunnel token 的文件路径；留空则用 ~/.cloudflared/<隧道名>.token'),
   publicHostname: z.string().default('').volatile().description('named tunnel 的对外地址，如 https://hooks.example.com'),
   secret: z.string().default('').description('高级：固定 webhook 密钥；留空则在凭据存储中生成'),
 })
@@ -331,7 +332,13 @@ function resolveOptions(config) {
     tunnel: read('tunnel') !== false,
     cloudflared: asString(read('cloudflared'), 'cloudflared'),
     tunnelToken: asString(read('tunnelToken'), ''),
-    tunnelTokenFile: expandPath(asString(read('tunnelTokenFile'), '')),
+    tunnelName: asString(read('tunnelName'), ''),
+    tunnelTokenFile: (() => {
+      const explicit = expandPath(asString(read('tunnelTokenFile'), ''))
+      if (explicit !== '') return explicit
+      const name = asString(read('tunnelName'), '')
+      return name === '' ? '' : expandPath(`~/.cloudflared/${name}.token`)
+    })(),
     publicHostname: asString(read('publicHostname'), '').replace(/\/+$/, ''),
   }
 }
@@ -366,6 +373,7 @@ export function apply(ctx, config) {
   let disposed = false
   let boundPort = 0
   let tunnelSignature = ''
+  let tokenCache = ''
 
   const later = (work, delay) => {
     const timer = setTimeout(() => {
@@ -408,17 +416,63 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Read the tunnel token from configuration, or from the file it names. */
-  const resolveTunnelToken = () => {
-    if (options.tunnelToken !== '') return options.tunnelToken
-    const file = live().tunnelTokenFile
-    if (file === '') return ''
+  /** Ask cloudflared for a tunnel's token; needs the cert.pem that `cloudflared tunnel login` wrote. */
+  const runTunnelToken = (name) => new Promise((resolve, reject) => {
+    let child
     try {
-      return readFileSync(file, 'utf8').trim()
+      child = spawn(resolveBinary(live().cloudflared), ['tunnel', 'token', name], { stdio: ['ignore', 'pipe', 'pipe'] })
     } catch (error) {
-      ctx.logger.warn(`webhook-trigger: 读取 tunnel token 文件失败 ${file}：${String(error)}`)
-      return ''
+      reject(error)
+      return
     }
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.on('data', chunk => { stdout += chunk.toString('utf8') })
+    child.stderr?.on('data', chunk => { stderr += chunk.toString('utf8') })
+    child.on('error', reject)
+    child.on('exit', (code) => {
+      const token = stdout.trim()
+      if (code === 0 && token !== '') resolve(token)
+      else reject(new Error((stderr.trim() || `cloudflared tunnel token exited with ${String(code)}`).slice(0, 300)))
+    })
+  })
+
+  /**
+   * Resolve the tunnel token: explicit config, then the token file, then ask cloudflared
+   * for the named tunnel and persist what it returns. `''` means "use a quick tunnel".
+   */
+  const resolveTunnelToken = async () => {
+    if (tokenCache !== '') return tokenCache
+    if (options.tunnelToken !== '') {
+      tokenCache = options.tunnelToken
+      return tokenCache
+    }
+    const current = live()
+    const file = current.tunnelTokenFile
+    if (file !== '') {
+      try {
+        const stored = readFileSync(file, 'utf8').trim()
+        if (stored !== '') {
+          tokenCache = stored
+          return tokenCache
+        }
+      } catch {
+        // Missing file is expected before the first fetch.
+      }
+    }
+    if (current.tunnelName === '') return ''
+    const fetched = await runTunnelToken(current.tunnelName)
+    tokenCache = fetched
+    if (file !== '') {
+      try {
+        mkdirSync(dirname(file), { recursive: true })
+        writeFileSync(file, `${fetched}\n`, { mode: 0o600 })
+        ctx.logger.info(`webhook-trigger: 已从 cloudflared 取到隧道 ${current.tunnelName} 的 token，写入 ${file}`)
+      } catch (error) {
+        ctx.logger.warn(`webhook-trigger: token 已取到但写入 ${file} 失败：${String(error)}`)
+      }
+    }
+    return fetched
   }
 
   /** Forget alert keys whose cooldown elapsed. */
@@ -528,13 +582,23 @@ export function apply(ctx, config) {
   /** Publish the loopback listener through Cloudflare and report the public address. */
   /** Tunnel-relevant configuration; a change here means cloudflared must reconnect. */
   const tunnelSignatureOf = (current, token) => JSON.stringify([
-    current.tunnel, current.cloudflared, current.publicHostname, current.tunnelTokenFile, token !== '',
+    current.tunnel, current.cloudflared, current.publicHostname,
+    current.tunnelName, current.tunnelTokenFile, token !== '',
   ])
 
-  const startTunnel = (port) => {
+  const startTunnel = async (port) => {
     const current = live()
     if (!current.tunnel || disposed) return
-    const token = resolveTunnelToken()
+    let token = ''
+    try {
+      token = await resolveTunnelToken()
+    } catch (error) {
+      state.tunnel = 'failed'
+      state.tunnelError = String(error)
+      ctx.logger.warn(`webhook-trigger: 取隧道 token 失败（需要先 cloudflared tunnel login）：${String(error)}`)
+      return
+    }
+    if (disposed) return
     tunnelSignature = tunnelSignatureOf(current, token)
     const named = token !== ''
     state.tunnelMode = named ? 'named' : 'quick'
@@ -612,7 +676,7 @@ export function apply(ctx, config) {
       }
       const delay = Math.min(60_000, 5000 * attempt)
       ctx.logger.info(`webhook-trigger: ${Math.round(delay / 1000)} 秒后重试公网隧道`)
-      later(() => startTunnel(port), delay)
+      later(() => { void startTunnel(port) }, delay)
     })
   }
 
@@ -744,7 +808,7 @@ export function apply(ctx, config) {
       state.localUrl = `http://${options.host}:${port}${live().path}`
       const startup = live()
       ctx.logger.info(`webhook-trigger: listening on ${state.localUrl} (skills ${startup.skills.join(',')}, cwd ${startup.cwd === '' ? 'Host default' : startup.cwd})`)
-      if (startup.tunnel) startTunnel(port)
+      if (startup.tunnel) void startTunnel(port)
       boundPort = port
     })
     // Volatile fields update in place; the tunnel cannot follow that without a reconnect.
@@ -760,11 +824,11 @@ export function apply(ctx, config) {
         return
       }
       if (state.tunnel === 'starting') return
-      const token = resolveTunnelToken()
-      if (tunnelSignatureOf(current, token) === tunnelSignature) return
+      if (tunnelSignatureOf(current, tokenCache) === tunnelSignature) return
       ctx.logger.info('webhook-trigger: 隧道配置已变化，重连 cloudflared')
+      tokenCache = ''
       stopTunnel()
-      startTunnel(boundPort)
+      void startTunnel(boundPort)
     }
     const reconcileTimer = setInterval(reconcileTunnel, 5000)
     if (typeof reconcileTimer.unref === 'function') reconcileTimer.unref()
