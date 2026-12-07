@@ -233,9 +233,9 @@ window.__ModuleLoader__.load({
               ? `读不到运行状态（本机端点未响应，端口可能不是 45871）。本机地址：${localUrl}`
               : `隧道 ${liveStatus.tunnel ?? '?'} · ${liveStatus.tunnelMode ?? '?'} · 最近一小时已触发 `
                 + `${liveStatus.acceptedLastHour ?? 0}/${liveStatus.maxPerHour ?? '∞'} 个会话。`
-                + (liveStatus.webhookUrl === undefined
-                  ? '第二行是「地址 + 密钥」的完整形式；取不到密钥时用 curl 本机地址查看。'
-                  : '第二行已含 ?token=，可直接粘贴；也可以只填第一行 + 在发送方填 Secret 走签名校验。')),
+                + (liveStatus.webhookUrl !== undefined
+                  ? '第二行已含 ?token=，可直接粘贴；也可以只填第一行 + 在发送方填 Secret 走签名校验。'
+                  : `页面拿不到密钥（桌面版页面来源是 file://），用 curl ${localUrl} 取 webhookUrl。`)),
         ),
         h('div', { style: styles.row },
           h('span', { style: styles.label }, '新会话工作区 (cwd)'),

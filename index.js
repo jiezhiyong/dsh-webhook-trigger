@@ -609,11 +609,12 @@ export function apply(ctx, config) {
   /** Report the addresses, and the generated secret only to local callers. */
   const health = (request) => {
     const origin = loopbackOrigin(request)
-    // A request that declares a foreign Origin never receives the secret, even when it
-    // reaches the listener directly: only local callers and local pages may read it.
-    const foreignOrigin = typeof request.headers.origin === 'string'
-      && request.headers.origin !== ''
-      && origin === ''
+    const headerOrigin = typeof request.headers.origin === 'string' ? request.headers.origin : ''
+    // A Desktop page loads over file://, so its Origin is the literal "null". It may read the
+    // status, but never the secret: any local file could claim that origin. A foreign Origin
+    // receives neither the secret nor a CORS header.
+    const opaqueOrigin = headerOrigin === 'null'
+    const foreignOrigin = headerOrigin !== '' && origin === '' && !opaqueOrigin
     const current = live()
     const publicUrl = state.tunnelMode === 'named' && current.publicHostname !== ''
       ? `${current.publicHostname}${current.path}`
@@ -633,7 +634,7 @@ export function apply(ctx, config) {
       acceptedLastHour: acceptedTimes.length,
       maxPerHour: current.maxPerHour,
     }
-    if (!foreignOrigin && (origin !== '' || isLocalRequest(request)) && state.secret !== '') {
+    if (!foreignOrigin && !opaqueOrigin && (origin !== '' || isLocalRequest(request)) && state.secret !== '') {
       body.secret = state.secret
       // Ready-to-paste sender URL; only local callers see it, because it embeds the secret.
       const base = body.publicUrl !== '' ? body.publicUrl : body.localUrl
@@ -768,6 +769,10 @@ export function apply(ctx, config) {
       const origin = loopbackOrigin(request)
       if (origin !== '') {
         response.setHeader('access-control-allow-origin', origin)
+        response.setHeader('vary', 'Origin')
+      } else if (request.headers.origin === 'null') {
+        // Desktop shells load the UI from file://, which sends an opaque "null" origin.
+        response.setHeader('access-control-allow-origin', 'null')
         response.setHeader('vary', 'Origin')
       }
       respond(response, 200, health(request))
