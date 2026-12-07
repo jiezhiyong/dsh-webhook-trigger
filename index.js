@@ -55,6 +55,15 @@ const BINARY_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/opt/homebrew/opt/c
 /** Cap on the raw payload quoted into a generic instruction. */
 const MAX_PROMPT_PAYLOAD_BYTES = 8000
 
+/** Instruction used when no template is configured; kept explicit so the form can show it. */
+const DEFAULT_PROMPT_TEMPLATE = `使用 {{skills}} 技能处理这条 webhook 消息。
+
+1. 先识别这是哪类事件；如果是 Sentry 告警，从原始内容里取出 issue id / shortId 和链接。
+2. 需要的上下文一律以文末「webhook 原始内容」为准，不要编造。
+3. 按技能流程做全链路排查，输出报告：问题现状 / 关键时间线与证据 / 可能原因（含文件与行号）/ 解决方案 / 客服话术。
+4. 证据不足就标注缺失环节与下一步核查建议。
+时间：{{now}}`
+
 /** Row configuration; every field has a default so a published bundle needs no per-user edit to run. */
 export const Config = z.object({
   host: z.string().default('127.0.0.1').description('监听地址，默认只监听本机'),
@@ -68,7 +77,7 @@ export const Config = z.object({
   projects: z.array(z.string()).default([]).volatile().description('只接受这些项目；空表示全部'),
   cooldownMinutes: z.natural().max(1440).default(30).volatile().description('同一 issue 的去重窗口（分钟）'),
   extraInstruction: z.string().default('').volatile().description('附加到 prompt 末尾的要求'),
-  promptTemplate: z.string().default('').volatile().description('自定义 prompt 模板；留空用内置模板'),
+  promptTemplate: z.string().default(DEFAULT_PROMPT_TEMPLATE).volatile().description('发给新会话的指令模板'),
   tunnel: z.boolean().default(true).volatile().description('是否启动 cloudflared 隧道'),
   cloudflared: z.string().default('cloudflared').volatile().description('cloudflared 可执行文件'),
   tunnelToken: z.string().default('').description('named tunnel 的 token（也可用 tunnelTokenFile）'),
@@ -250,94 +259,43 @@ function quotePayload(payload, rawBody) {
 function renderTemplate(template, named, payload) {
   return template.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, (whole, name) => {
     const key = name.trim()
-    if (Object.prototype.hasOwnProperty.call(named, key)) return named[key]
-    return stringifyValue(lookupPath(payload, key))
+    const own = Object.prototype.hasOwnProperty.call(named, key) ? named[key] : undefined
+    if (own !== undefined && own !== '') return own
+    // A Sentry shorthand that came back empty falls back to the same key on a generic payload.
+    const fromPayload = stringifyValue(lookupPath(payload, key))
+    if (fromPayload !== '') return fromPayload
+    return own === undefined ? '' : own
   })
 }
 
-/** Placeholder names that carry webhook data rather than run-time facts. */
-const DATA_PLACEHOLDERS = new Set([
-  'action', 'issueId', 'shortId', 'title', 'culprit', 'url', 'project', 'environment', 'level', 'body',
-])
-
-/**
- * Whether a template already injects webhook data itself. A template without such a
- * placeholder is treated as plain instructions, so the raw payload is appended and the
- * new Session can read the fields it needs.
- */
-function templateUsesData(template) {
-  for (const match of template.matchAll(/\{\{\s*([^{}]+?)\s*\}\}/g)) {
-    const key = match[1].trim()
-    if (DATA_PLACEHOLDERS.has(key) || key.includes('.')) return true
-  }
-  return false
+/** Whether a template embeds the payload itself, so it must not be appended again. */
+function templateEmbedsBody(template) {
+  return /\{\{\s*body\s*\}\}/i.test(template)
 }
 
 /** Build the instruction delivered to the new Session. */
 function buildPrompt(issue, options, rawBody, payload) {
-  if (options.promptTemplate !== '') {
-    const now = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' })
-    const rendered = renderTemplate(options.promptTemplate, {
-      action: issue.action,
-      issueId: issue.issueId,
-      shortId: issue.shortId,
-      title: issue.title,
-      culprit: issue.culprit,
-      url: issue.url,
-      project: issue.project,
-      environment: issue.environment,
-      level: issue.level,
-      skill: options.skills[0] ?? '',
-      skills: options.skills.join('、'),
-      now,
-      body: quotePayload(payload, rawBody),
-    }, payload)
-    if (rendered.trim() === '') {
-      return '收到一条 webhook 消息，但 promptTemplate 渲染后为空；请检查模板里的占位符是否存在于该 payload。'
-    }
-    if (templateUsesData(options.promptTemplate)) return rendered
-    return `${rendered}\n\n## webhook 原始内容\n\`\`\`json\n${quotePayload(payload, rawBody)}\n\`\`\``
-  }
-  const recognised = issue.issueId !== '' || issue.shortId !== '' || issue.title !== '' || issue.url !== ''
-  if (!recognised) {
-    const lines = [
-      '收到一条 webhook 消息，请先判断它要你做什么，再动手执行。',
-      '',
-      '## 消息',
-      `- action：${issue.action === '' ? '未提供' : issue.action}`,
-      `- 预设技能：${options.skills.join('、') || '（未配置）'}（若这条消息是线上告警，按这些技能做全链路排查）`,
-      '',
-      '## 原始内容',
-      '```json',
-      quotePayload(payload, rawBody),
-      '```',
-    ]
-    if (options.extraInstruction !== '') lines.push('', '## 附加要求', options.extraInstruction)
-    return lines.join('\n')
-  }
-  const lines = [
-    `使用 ${options.skills.join(' / ')} 技能排查这条 Sentry 告警。`,
-    '',
-    '## 告警',
-    `- 来源：Sentry webhook（action: ${issue.action === '' ? 'unknown' : issue.action}）`,
-  ]
-  if (issue.shortId !== '') lines.push(`- Issue：${issue.shortId}`)
-  if (issue.issueId !== '') lines.push(`- Issue ID：${issue.issueId}`)
-  if (issue.url !== '') lines.push(`- 链接：${issue.url}`)
-  if (issue.title !== '') lines.push(`- 标题：${issue.title}`)
-  if (issue.culprit !== '') lines.push(`- 位置：${issue.culprit}`)
-  if (issue.project !== '') lines.push(`- 项目：${issue.project}`)
-  if (issue.environment !== '') lines.push(`- 环境：${issue.environment}`)
-  if (issue.level !== '') lines.push(`- 级别：${issue.level}`)
-  lines.push(
-    '',
-    '## 要求',
-    `1. 依次加载 ${options.skills.join('、')} 技能，按它们的流程执行：优先读仓库根目录 .troubleshoot.yaml；未指定环境一律按 prod、北京时间。`,
-    '2. 从 Sentry 事件上下文反查 memberId / traceId，再并行查 Kibana 服务端日志、DaaS 埋点、SRE 链路日志，并对照当前仓库代码定位根因。',
-    '3. 按技能模板输出五段式报告：问题现状 / 关键时间线与证据 / 可能原因（含文件与行号）/ 解决方案 / 客服话术。',
-    '4. 证据不足就标注缺失环节与下一步核查建议，不要编造日志内容。',
-  )
+  const template = options.promptTemplate.trim() === '' ? DEFAULT_PROMPT_TEMPLATE : options.promptTemplate
+  const now = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' })
+  const body = quotePayload(payload, rawBody)
+  const rendered = renderTemplate(template, {
+    action: issue.action,
+    issueId: issue.issueId,
+    shortId: issue.shortId,
+    title: issue.title,
+    culprit: issue.culprit,
+    url: issue.url,
+    project: issue.project,
+    environment: issue.environment,
+    level: issue.level,
+    skill: options.skills[0] ?? '',
+    skills: options.skills.join('、'),
+    now,
+    body,
+  }, payload)
+  const lines = [rendered.trim()]
   if (options.extraInstruction !== '') lines.push('', '## 附加要求', options.extraInstruction)
+  if (!templateEmbedsBody(template)) lines.push('', '## webhook 原始内容', '```json', body, '```')
   return lines.join('\n')
 }
 

@@ -30,12 +30,12 @@ CLI 等价写法：`dsh plugin add <spec>`。
     publicHostname: https://hooks.example.com   # 可选：固定域名
     tunnelTokenFile: ~/.cloudflared/dsh-webhook.token  # 可选：named tunnel 的 token 文件
     promptTemplate: |
-      从 webhook 里取出 sentry issue id，使用 {{skill}} 技能排查问题
+      从 webhook 里取出 sentry issue id，使用 {{skills}} 技能排查问题
 ```
 
 `promptTemplate` 占位符：`{{title}} {{url}} {{issueId}} {{shortId}} {{culprit}} {{project}} {{environment}} {{level}} {{action}} {{skills}} {{skill}} {{now}} {{body}}`，也支持任意字段路径 `{{data.issue.title}}`、`{{data.events[0].message}}`。`{{skills}}` 是逗号列表渲染出的全部技能，`{{skill}}` 是其中第一个。
 
-**模板可以只写指令**：没有引用任何数据占位符（`title`/`url`/`issueId`/`body` 或带点的字段路径）时，插件会自动把 webhook 原始 JSON 附在末尾，模型自己从里面取字段；引用了占位符就按你写的来，不再重复贴 payload。
+模板默认就填好了（可在配置页直接改，不能留空）。**无论模板是否引用占位符，webhook 原始 JSON 都会附在末尾**，除非模板里写了 `{{body}}`（那样只附加一次）。`{{skills}}`/`{{skill}}`/`{{now}}` 是运行信息，不算数据占位符；`{{title}}` 这类取不到 Sentry 字段时会回落到 payload 里的同名字段。
 
 配置页里的技能字段是一行输入，**用逗号分隔可以填多个**（如 `troubleshoot, sentry-fix-issues`），保存后会存成数组。
 
@@ -65,7 +65,7 @@ curl -s -X POST "http://127.0.0.1:45871/webhook?rotate=1&token=<当前secret>" |
 cloudflared tunnel login
 cloudflared tunnel create dsh-webhook
 cloudflared tunnel route dns dsh-webhook hooks.example.com
-cloudflared tunnel token dsh-webhook > ~/.cloudflared/dsh-webhook.token
+cloudflared tunnel token dsh-webhook > ~/.cloudflared/dsh-webhook.token   # cloudflared 只打印到终端，需要自己重定向
 chmod 600 ~/.cloudflared/dsh-webhook.token
 ```
 

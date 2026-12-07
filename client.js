@@ -18,11 +18,23 @@ window.__ModuleLoader__.load({
     const TEXT_FIELDS = [
       { key: 'skills', label: '技能 (skills)', hint: '逗号分隔可多选，例如 troubleshoot, sentry-fix-issues；新会话会依次加载。' },
       { key: 'publicHostname', label: '固定域名 (publicHostname)', hint: 'named tunnel 的对外地址，例如 https://hooks.example.com；留空则用随机 trycloudflare 域名。' },
-      { key: 'tunnelTokenFile', label: '隧道 token 文件 (tunnelTokenFile)', hint: '把 cloudflared tunnel token 写进这个文件，密钥就不进配置。' },
+      { key: 'tunnelTokenFile', label: '隧道 token 文件 (tunnelTokenFile)', hint: 'cloudflared 只会把 token 打印到终端，不会自己写文件；需要自己重定向：cloudflared tunnel token <隧道名> > ~/.cloudflared/dsh-webhook.token' },
       { key: 'path', label: '路径 (path)', hint: 'webhook 接收路径，默认 /webhook。' },
     ]
 
     const MANUAL = '__manual__'
+
+    // Fallback shown when the stored template is empty. Keep in sync with
+    // DEFAULT_PROMPT_TEMPLATE in index.js, which also applies it at runtime.
+    const DEFAULT_PROMPT_TEMPLATE = `使用 {{skills}} 技能处理这条 webhook 消息。
+
+1. 先识别这是哪类事件；如果是 Sentry 告警，从原始内容里取出 issue id / shortId 和链接。
+2. 需要的上下文一律以文末「webhook 原始内容」为准，不要编造。
+3. 按技能流程做全链路排查，输出报告：问题现状 / 关键时间线与证据 / 可能原因（含文件与行号）/ 解决方案 / 客服话术。
+4. 证据不足就标注缺失环节与下一步核查建议。
+时间：{{now}}`
+
+    const TUNNEL_KEYS = ['tunnel', 'cloudflared', 'tunnelTokenFile', 'publicHostname']
 
     const styles = {
       wrap: { display: 'flex', flexDirection: 'column', gap: '14px', maxWidth: '720px' },
@@ -120,6 +132,15 @@ window.__ModuleLoader__.load({
       const save = async () => {
         setSaving(true)
         setMessage('')
+        const promptText = String(Object.prototype.hasOwnProperty.call(draft, 'promptTemplate')
+          ? (draft.promptTemplate ?? '')
+          : (accepted.promptTemplate ?? DEFAULT_PROMPT_TEMPLATE))
+        if (promptText.trim() === '') {
+          setMessage('prompt 模板不能为空：留空的指令会让会话没有可执行的内容。')
+          setSaving(false)
+          return
+        }
+        const touchesTunnel = TUNNEL_KEYS.some(key => Object.prototype.hasOwnProperty.call(draft, key))
         const ops = []
         for (const key of Object.keys(draft)) {
           ops.push({ op: 'set', path: [key], value: toConfigValue(key, draft[key]) })
@@ -131,7 +152,9 @@ window.__ModuleLoader__.load({
         }
         try {
           const acceptedWrite = await form.mutate(ops, form.state.revision)
-          setMessage(acceptedWrite ? '已保存，立即生效（隧道相关改动会在几秒内重连）。' : 'Host 拒绝了这次写入，请重试。')
+          setMessage(acceptedWrite
+            ? (touchesTunnel ? '已保存；隧道相关改动会在几秒内重连。' : '已保存，立即生效。')
+            : 'Host 拒绝了这次写入，请重试。')
           if (acceptedWrite) setDraft({})
         } catch (error) {
           setMessage(`保存失败：${String(error)}`)
@@ -146,6 +169,15 @@ window.__ModuleLoader__.load({
       const showManualInput = manualCwd || (cwdValue !== '' && !cwdIsKnown && workspaces !== null)
       const selectValue = showManualInput ? MANUAL : cwdValue
 
+      const pathValue = (() => {
+        const raw = String(valueOf('path') || '/webhook')
+        return raw.startsWith('/') ? raw : `/${raw}`
+      })()
+      const hostname = String(valueOf('publicHostname') || '').replace(/\/+$/, '')
+      const publicUrl = hostname === '' ? '' : `${hostname}${pathValue}`
+      const localUrl = `http://127.0.0.1:45871${pathValue}`
+      const promptValue = String(valueOf('promptTemplate')) || DEFAULT_PROMPT_TEMPLATE
+
       const onCwdSelect = (value) => {
         if (value === MANUAL) {
           setManualCwd(true)
@@ -156,6 +188,26 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { style: styles.wrap },
+        h('div', { style: styles.row },
+          h('span', { style: styles.label }, '接收地址（填给发送方）'),
+          publicUrl === ''
+            ? h('input', {
+              style: styles.input,
+              readOnly: true,
+              value: localUrl,
+              onFocus: event => event.target.select(),
+            })
+            : h('input', {
+              style: styles.input,
+              readOnly: true,
+              value: publicUrl,
+              onFocus: event => event.target.select(),
+            }),
+          h('span', { style: styles.hint },
+            publicUrl === ''
+              ? `未配置固定域名时公网地址是随机的 trycloudflare 域名，每次重启都会变；上面是本机地址，公网地址见插件日志或执行 curl ${localUrl} 查看。`
+              : `本机地址（调试/鉴权检查）：${localUrl}；签名密钥不在此显示，用 curl ${localUrl} 查看。`),
+        ),
         h('div', { style: styles.row },
           h('span', { style: styles.label }, '新会话工作区 (cwd)'),
           workspaces === null
@@ -190,17 +242,20 @@ window.__ModuleLoader__.load({
           h('span', { style: styles.label }, 'prompt 模板 (promptTemplate)'),
           h('textarea', {
             style: { ...styles.input, ...styles.textarea },
-            value: String(valueOf('promptTemplate')),
+            value: promptValue,
             spellCheck: false,
             onChange: event => update('promptTemplate', event.target.value),
           }),
           h('span', { style: styles.hint },
-            '留空使用内置模板。只写自然语言即可（如「从 webhook 里取出 sentry issue id，用 {{skill}} 技能排查」）：'
-            + '没引用数据占位符时会自动把 webhook 原始 JSON 附在末尾；用 {{title}} {{url}} {{issueId}} {{body}} '
-            + '或 {{data.issue.title}} 这类占位符则按你写的来，不再重复贴 payload。'),
+            '默认模板已填入，可直接改，不能留空。占位符：{{skills}} {{skill}} {{now}} 是运行信息；'
+            + '{{title}} {{url}} {{issueId}} {{body}} 或任意字段路径（如 {{data.issue.title}}）取 payload 字段，'
+            + '取不到时 {{title}} 这类还会回落到 payload 里的同名字段。'
+            + '无论是否引用占位符，webhook 原始 JSON 都会附在末尾；模板里写了 {{body}} 就不再重复附加。'),
         ),
         h('label', { style: styles.row },
           h('span', { style: styles.label }, '去重窗口（分钟）'),
+          h('span', { style: styles.hint },
+            '同一个 issue 在这个时间窗内重复告警只处理一次，避免一次故障刷出几十个会话；填 0 表示不去重。'),
           h('input', {
             style: { ...styles.input, maxWidth: '160px' },
             type: 'number',
