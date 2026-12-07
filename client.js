@@ -125,6 +125,11 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = React.useState(false)
       const [manualCwd, setManualCwd] = React.useState(false)
       const { items: workspaces, error: workspaceError } = useWorkspaces(props.workspaceRemote)
+      const acceptedPath = (() => {
+        const raw = String(accepted.path || '/webhook')
+        return raw.startsWith('/') ? raw : `/${raw}`
+      })()
+      const liveStatus = useLiveStatus(acceptedPath)
 
       if (props.view === 'summary') {
         return h('span', null, '配置接收地址、技能与隧道')
@@ -193,6 +198,9 @@ window.__ModuleLoader__.load({
       const publicUrl = hostname === '' ? '' : `${hostname}${pathValue}`
       const localUrl = `http://127.0.0.1:45871${pathValue}`
       const promptValue = String(valueOf('promptTemplate')) || DEFAULT_PROMPT_TEMPLATE
+      const effectiveUrl = (liveStatus !== null && typeof liveStatus.publicUrl === 'string' && liveStatus.publicUrl !== '')
+        ? liveStatus.publicUrl
+        : (publicUrl !== '' ? publicUrl : localUrl)
 
       const onCwdSelect = (value) => {
         if (value === MANUAL) {
