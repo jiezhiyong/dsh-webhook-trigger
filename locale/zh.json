@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Webhook 触发会话",
-    "description": "在本地 HTTP 端点接收 webhook 消息；每条通过过滤的消息都会自动新建一个会话去处理。promptTemplate 可自定义指令：用 {{title}} {{url}} {{skill}} {{now}} {{body}} 等占位符，或任意字段路径如 {{data.issue.title}}，取不到就渲染成空。留空则用内置模板：Sentry 告警按 troubleshoot 技能做全链路排查，其他 payload 把原始 JSON 交给新会话判断。默认还会启动 cloudflared 隧道：填 tunnelToken + publicHostname 就用固定域名，留空则用随机 trycloudflare 域名；公网地址与签名密钥写在日志里，GET 端点即可查看。隧道地址与密钥每次重启都会变化；Host 未运行时到达的消息不会被接收；每条消息消耗一次模型会话。",
+    "description": "在本地 HTTP 端点接收 webhook 消息，自动新建会话去处理消息。例如，你可以使用 promptTemplate 自定义指令：从消息数据中提取 sentry issue id，使用技能 {{skill}} 做全链路排查。该插件默认还会启动 cloudflared 隧道：填 tunnelToken + publicHostname 就用固定域名，留空则用随机 trycloudflare 域名；公网地址与签名密钥写在日志里，GET 端点即可查看。隧道地址与密钥每次重启都会变化；Host 未运行时到达的消息不会被接收；每条消息消耗一次模型会话。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

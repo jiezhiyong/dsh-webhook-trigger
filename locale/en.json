@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Webhook-triggered sessions",
-    "description": "Receives webhook messages on a local HTTP endpoint and opens a new conversation for each accepted one. promptTemplate customizes the instruction with placeholders such as {{title}}, {{url}}, {{skill}}, {{now}} and {{body}}, or any payload path like {{data.issue.title}}; an absent value renders empty. Left empty, the built-in templates apply: a Sentry issue becomes a troubleshoot run, and any other payload is handed over as raw JSON. It also starts a cloudflared tunnel: with tunnelToken and publicHostname the address is fixed, otherwise it is a random trycloudflare hostname; the public URL and signing secret are logged, readable from a GET on the endpoint. The tunnel URL and secret change on every restart; messages that arrive while the Host is not running are never received; every accepted message costs one model conversation.",
+    "description": "Receives webhook messages on a local HTTP endpoint and opens a new conversation to handle each one. For example, use promptTemplate to define the instruction: extract the Sentry issue id from the payload and investigate it with the {{skill}} skill. The plugin also starts a cloudflared tunnel by default: set tunnelToken + publicHostname for a fixed domain, or leave them empty for a random trycloudflare hostname; the public URL and signing secret are logged and readable from a GET on the endpoint. The tunnel URL and secret change on every restart; messages that arrive while the Host is not running are never received; every accepted message costs one model conversation.",
     "detail": "docs/DETAIL.md"
   }
 }

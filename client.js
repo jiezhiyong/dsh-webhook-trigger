@@ -4,6 +4,10 @@
  * The page reads the row's accepted configuration from the Plugin Manager and
  * writes fields back through the Host's configuration editor, so a value typed
  * here lands in the user's profile layer, never in the published bundle.
+ *
+ * The working directory field is a dropdown of the Host's registered Workspaces
+ * (via `ctx.remote.workspace`); when that namespace is unavailable or the path
+ * is not a known Workspace, it falls back to a plain text input.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-webhook-trigger',
@@ -12,12 +16,13 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const TEXT_FIELDS = [
-      { key: 'cwd', label: '新会话工作目录 (cwd)', hint: '留空则用 Host 默认项目目录。排查类技能需要指向业务仓库。' },
       { key: 'skills', label: '技能 (skills)', hint: '逗号分隔可多选，例如 troubleshoot, sentry-fix-issues；新会话会依次加载。' },
       { key: 'publicHostname', label: '固定域名 (publicHostname)', hint: 'named tunnel 的对外地址，例如 https://hooks.example.com；留空则用随机 trycloudflare 域名。' },
       { key: 'tunnelTokenFile', label: '隧道 token 文件 (tunnelTokenFile)', hint: '把 cloudflared tunnel token 写进这个文件，密钥就不进配置。' },
       { key: 'path', label: '路径 (path)', hint: 'webhook 接收路径，默认 /webhook。' },
     ]
+
+    const MANUAL = '__manual__'
 
     const styles = {
       wrap: { display: 'flex', flexDirection: 'column', gap: '14px', maxWidth: '720px' },
@@ -47,12 +52,51 @@ window.__ModuleLoader__.load({
       return ''
     }
 
+    /** Load the Host Workspace list once, returning `[{ path, title }]`. */
+    function useWorkspaces(remote) {
+      const [items, setItems] = React.useState(null) // null = loading
+      const [error, setError] = React.useState('')
+      React.useEffect(() => {
+        if (remote === undefined || remote === null) {
+          setItems([])
+          setError('workspace namespace unavailable')
+          return
+        }
+        const controller = new AbortController()
+        let active = true
+        ;(async () => {
+          try {
+            for await (const frame of remote.follow(controller.signal)) {
+              if (frame.type !== 'baseline') continue
+              const list = (frame.value?.items ?? []).map(item => ({
+                path: item.path,
+                title: item.title,
+              }))
+              if (active) setItems(list)
+              break
+            }
+          } catch (cause) {
+            if (active) setError(String(cause))
+          } finally {
+            controller.abort()
+          }
+        })()
+        return () => {
+          active = false
+          controller.abort()
+        }
+      }, [remote])
+      return { items, error }
+    }
+
     function RowConfigForm(props) {
       const form = props.form
       const accepted = form?.state?.value ?? {}
       const [draft, setDraft] = React.useState({})
       const [message, setMessage] = React.useState('')
       const [saving, setSaving] = React.useState(false)
+      const [manualCwd, setManualCwd] = React.useState(false)
+      const { items: workspaces, error: workspaceError } = useWorkspaces(props.workspaceRemote)
 
       if (props.view === 'summary') {
         return h('span', null, '配置接收地址、技能与隧道')
@@ -96,7 +140,42 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const cwdValue = String(valueOf('cwd'))
+      const knownPaths = workspaces === null ? [] : workspaces.map(item => item.path)
+      const cwdIsKnown = cwdValue === '' || knownPaths.includes(cwdValue)
+      const showManualInput = manualCwd || (cwdValue !== '' && !cwdIsKnown && workspaces !== null)
+      const selectValue = showManualInput ? MANUAL : cwdValue
+
+      const onCwdSelect = (value) => {
+        if (value === MANUAL) {
+          setManualCwd(true)
+        } else {
+          setManualCwd(false)
+          update('cwd', value)
+        }
+      }
+
       return h('div', { style: styles.wrap },
+        h('div', { style: styles.row },
+          h('span', { style: styles.label }, '新会话工作区 (cwd)'),
+          workspaces === null
+            ? h('span', { style: styles.hint }, workspaceError === '' ? '加载工作区列表…' : `读取工作区失败：${workspaceError}`)
+            : h('select', { style: styles.input, value: selectValue, onChange: event => onCwdSelect(event.target.value) },
+              h('option', { value: '' }, '（Host 默认工作目录）'),
+              workspaces.map(item => h('option', { key: item.path, value: item.path }, `${item.title} — ${item.path}`)),
+              h('option', { value: MANUAL }, '手动输入路径…'),
+            ),
+          showManualInput
+            ? h('input', {
+              style: styles.input,
+              value: cwdValue,
+              spellCheck: false,
+              placeholder: '/absolute/path/to/repo',
+              onChange: event => update('cwd', event.target.value),
+            })
+            : null,
+          h('span', { style: styles.hint }, '触发的会话会建在这个目录、归入对应的工作区；留空用 Host 默认。'),
+        ),
         TEXT_FIELDS.map(field => h('label', { key: field.key, style: styles.row },
           h('span', { style: styles.label }, field.label),
           h('input', {
@@ -154,12 +233,13 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'remote', 'remote.workspace'],
       apply(ctx) {
+        const workspaceRemote = ctx.remote === undefined ? undefined : ctx.remote.workspace
         ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config',
           key: 'dsh-webhook-trigger#webhook-trigger',
-        }, RowConfigForm))
+        }, props => h(RowConfigForm, { ...props, workspaceRemote })))
       },
     }
   },

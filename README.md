@@ -13,6 +13,7 @@
 
 1. 在 **发现** 里找到 `dsh-webhook-trigger`，安装
 2. 或本地目录安装：Plugins → Add plugin → 填绝对路径
+3. 或从 GitHub 装：`dsh plugin add github:jiezhiyong/dsh-webhook-trigger`
 
 CLI 等价写法：`dsh plugin add <spec>`。
 
@@ -24,7 +25,7 @@ CLI 等价写法：`dsh plugin add <spec>`。
 - id: webhook-trigger
   name: dsh-webhook-trigger
   config:
-    cwd: /path/to/your/repo          # 新会话的工作目录
+    cwd: /path/to/your/repo          # 新会话的工作区（目录）
     skills: [troubleshoot, sentry-fix-issues]   # 新会话依次加载的技能，可多个
     publicHostname: https://hooks.example.com   # 可选：固定域名
     tunnelTokenFile: ~/.cloudflared/dsh-webhook.token  # 可选：named tunnel 的 token 文件
@@ -37,6 +38,8 @@ CLI 等价写法：`dsh plugin add <spec>`。
 **模板可以只写指令**：没有引用任何数据占位符（`title`/`url`/`issueId`/`body` 或带点的字段路径）时，插件会自动把 webhook 原始 JSON 附在末尾，模型自己从里面取字段；引用了占位符就按你写的来，不再重复贴 payload。
 
 配置页里的技能字段是一行输入，**用逗号分隔可以填多个**（如 `troubleshoot, sentry-fix-issues`），保存后会存成数组。
+
+「新会话工作区」是下拉框：列出当前 DSH 已注册的工作区（标题 + 目录），选中即把 `cwd` 指向那个目录；也可以选「手动输入路径」填一个不在列表里的目录。
 
 ## 拿到地址和密钥
 
@@ -80,3 +83,16 @@ chmod 600 ~/.cloudflared/dsh-webhook.token
 ## 许可
 
 MIT
+
+## 发布到 dsh.so（提交清单）
+
+提交入口 <https://www.dsh.so/zh/submit/> 的接受标准，本仓库已对齐：
+
+- [x] DSH 兼容信号：`package.json` 的 `dsh.bundle.patch` 字段
+- [x] README 带安装说明（本节上方）
+- [x] 开源许可证：MIT（`LICENSE`）
+- [x] 插件 id 规范：仓库名 `dsh-webhook-trigger` 匹配 `^[a-z0-9]+(-[a-z0-9]+)*$`
+- [x] 可扫描源码：`index.js` / `client.js`
+- [ ] 安全扫描：无硬编码密钥（密钥运行时生成、存凭据存储）；唯一子进程是本地 `cloudflared`，固定参数、无 shell、不下载执行代码
+
+给仓库加 `dsh-plugin` topic 会被自动索引；声明了仓库后，星标 / fork / 许可证会从 GitHub 自动同步。

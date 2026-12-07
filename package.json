@@ -1,7 +1,6 @@
 {
   "name": "dsh-webhook-trigger",
   "version": "1.0.0",
-  "private": true,
   "type": "module",
   "description": "Receive webhook messages and open a new DSH conversation for each accepted one.",
   "exports": {
@@ -46,5 +45,16 @@
   ],
   "engines": {
     "dsh": "^0.2.0-rc.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jiezhiyong/dsh-webhook-trigger"
+  },
+  "homepage": "https://github.com/jiezhiyong/dsh-webhook-trigger#readme",
+  "bugs": {
+    "url": "https://github.com/jiezhiyong/dsh-webhook-trigger/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
