@@ -61,7 +61,7 @@
 ## 拿到地址和密钥
 
 ```bash
-curl -s http://127.0.0.1:45871/webhook | python3 -m json.tool
+curl -s http://localhost:45871/webhook | python3 -m json.tool
 ```
 
 | 字段 | 用途 |
@@ -74,7 +74,7 @@ curl -s http://127.0.0.1:45871/webhook | python3 -m json.tool
 轮换密钥（只允许本机 + 当前密钥）：
 
 ```bash
-curl -s -X POST "http://127.0.0.1:45871/webhook?rotate=1&token=<当前secret>" | python3 -m json.tool
+curl -s -X POST "http://localhost:45871/webhook?rotate=1&token=<当前secret>" | python3 -m json.tool
 ```
 
 **密钥不进配置文件**：首次运行自动生成，存在 DSH 凭据存储里，重启不变。
@@ -105,7 +105,7 @@ publicHostname: https://hooks.example.com
 
 ## 网络与进程行为
 
-- 监听 `127.0.0.1:45871`（可配），只接受 `GET`（状态）与 `POST`（webhook）
+- 监听 `127.0.0.1:45871`（可配），只接受 `GET`（状态）与 `POST`（webhook）；安全边界见 [SECURITY.md](SECURITY.md)
 - 启动一个 `cloudflared` 子进程做隧道，插件停用时一并结束
 - 每条被接受的消息消耗一次模型会话；`GET` 只对**本机 curl、桌面版页面（`dsh-app://`）、本机 http 页面**返回密钥，纯 `file://` 页面与外部来源读不到
 - Host 未运行时到达的消息不会被接收

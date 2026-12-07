@@ -108,7 +108,7 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = React.useState(null)
       React.useEffect(() => {
         const controller = new AbortController()
-        fetch(`http://127.0.0.1:45871${pathValue}`, { signal: controller.signal })
+        fetch(`http://localhost:45871${pathValue}`, { signal: controller.signal })
           .then(response => (response.ok ? response.json() : null))
           .then(value => { if (!controller.signal.aborted) setStatus(value) })
           .catch(() => { if (!controller.signal.aborted) setStatus(null) })
@@ -196,7 +196,7 @@ window.__ModuleLoader__.load({
       })()
       const hostname = String(valueOf('publicHostname') || '').replace(/\/+$/, '')
       const publicUrl = hostname === '' ? '' : `${hostname}${pathValue}`
-      const localUrl = `http://127.0.0.1:45871${pathValue}`
+      const localUrl = `http://localhost:45871${pathValue}`
       const promptValue = String(valueOf('promptTemplate')) || DEFAULT_PROMPT_TEMPLATE
       const effectiveUrl = (liveStatus !== null && typeof liveStatus.publicUrl === 'string' && liveStatus.publicUrl !== '')
         ? liveStatus.publicUrl
@@ -311,7 +311,7 @@ window.__ModuleLoader__.load({
         ),
         h('p', { style: styles.hint },
           'webhook 签名密钥不在这里编辑：它由 Host 生成并保存在凭据存储中，在本机执行 ',
-          h('code', { style: styles.mono }, 'curl http://127.0.0.1:' + String(accepted.port ?? 45871) + String(valueOf('path') || '/webhook')),
+          h('code', { style: styles.mono }, 'curl http://localhost:' + String(accepted.port ?? 45871) + String(valueOf('path') || '/webhook')),
           ' 查看地址与密钥（公网访问不会返回密钥）；轮换：POST 本机 /webhook?rotate=1&token=当前密钥。'),
       )
     }

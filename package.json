@@ -17,7 +17,8 @@
     "docs",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "SECURITY.md"
   ],
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.19.0"

@@ -429,6 +429,10 @@ export function apply(ctx, config) {
     listenerError: '',
   }
   let tunnelChild = null
+  /** Every spawned tunnel process, so a superseded one is still killed on stop/dispose. */
+  const tunnelChildren = new Set()
+  /** Serializes tunnel starts: an async start must finish before another replaces it. */
+  let tunnelStarting = false
   let disposed = false
   let boundPort = 0
   let tunnelSignature = ''
@@ -644,17 +648,32 @@ export function apply(ctx, config) {
   }
 
   /** Stop the current tunnel process, if any. */
-  const stopTunnel = () => {
-    const child = tunnelChild
+  const stopTunnel = (hard = false) => {
     tunnelChild = null
-    if (child === null || child.exitCode !== null) return
-    try {
-      child.kill('SIGTERM')
-      later(() => {
-        if (child.exitCode === null) child.kill('SIGKILL')
-      }, 5000)
-    } catch (error) {
-      ctx.logger.warn(`webhook-trigger: could not stop cloudflared: ${String(error)}`)
+    for (const child of tunnelChildren) {
+      if (child.exitCode !== null) {
+        tunnelChildren.delete(child)
+        continue
+      }
+      try {
+        child.kill(hard ? 'SIGKILL' : 'SIGTERM')
+        if (hard) {
+          tunnelChildren.delete(child)
+          continue
+        }
+        later(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill('SIGKILL')
+            } catch {
+              // The process already exited between the check and the signal.
+            }
+          }
+          tunnelChildren.delete(child)
+        }, 5000)
+      } catch (error) {
+        ctx.logger.warn(`webhook-trigger: could not stop cloudflared: ${String(error)}`)
+      }
     }
   }
 
@@ -668,6 +687,21 @@ export function apply(ctx, config) {
   const startTunnel = async (port) => {
     const current = live()
     if (!current.tunnel || disposed) return
+    if (tunnelStarting) {
+      // A start is already in flight; the reconcile loop picks up the newer config next tick.
+      ctx.logger.info('webhook-trigger: 隧道正在启动，跳过重复启动')
+      return
+    }
+    tunnelStarting = true
+    try {
+      await launchTunnel(port, current)
+    } finally {
+      tunnelStarting = false
+    }
+  }
+
+  /** Spawn cloudflared for one configuration; callers serialize through startTunnel. */
+  const launchTunnel = async (port, current) => {
     let token = ''
     try {
       token = await resolveTunnelToken()
@@ -698,7 +732,7 @@ export function apply(ctx, config) {
         resolveBinary(current.cloudflared),
         named
           ? ['tunnel', '--no-autoupdate', 'run', '--token', token]
-          : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`],
+          : ['tunnel', '--no-autoupdate', '--url', `http://${current.host}:${port}`],
         { stdio: ['ignore', 'pipe', 'pipe'] },
       )
     } catch (error) {
@@ -708,6 +742,7 @@ export function apply(ctx, config) {
       return
     }
     tunnelChild = child
+    tunnelChildren.add(child)
     const announce = () => {
       state.tunnel = 'running'
       state.tunnelAttempts = 0
@@ -739,6 +774,7 @@ export function apply(ctx, config) {
       ctx.logger.warn(`webhook-trigger: cloudflared 无法执行（${String(error)}）；安装：brew install cloudflared`)
     })
     child.on('exit', (code) => {
+      tunnelChildren.delete(child)
       if (tunnelChild === child) tunnelChild = null
       if (disposed) return
       const lastLine = output.trim().split('\n').slice(-1)[0] ?? ''
@@ -929,8 +965,8 @@ export function apply(ctx, config) {
 
     return () => {
       disposed = true
-      // 先停隧道（会往 timers 里排一个 SIGKILL 兜底），再统一清空，避免留下悬空定时器。
-      stopTunnel()
+      // 卸载时直接 SIGKILL 所有隧道进程，避免留下孤儿 cloudflared。
+      stopTunnel(true)
       for (const timer of timers) clearTimeout(timer)
       timers.clear()
       server.close()
