@@ -49,7 +49,12 @@ CLI 等价写法：`dsh plugin add <spec>`。
 curl -s http://127.0.0.1:45871/webhook | python3 -m json.tool
 ```
 
-返回里的 `publicUrl` 填到发送方，`secret` 填到发送方的签名密钥（或直接用 `?token=<secret>`）。**`secret` 只在本机直接访问时返回**——经 Cloudflare 隧道（带 `cf-*` 头）的请求拿不到它；它也会在启动日志里打一行。
+返回里有两个可直接用的字段：
+
+- `webhookUrl` —— **完整地址，已带 `?token=<密钥>`**，直接粘到发送方即可
+- `publicUrl` / `secret` —— 分开的值，适合在发送方集成里填「Webhook URL + Secret」走签名校验
+
+两者只在**本机**访问时返回（经 Cloudflare 隧道的请求拿不到密钥）。签名校验和 token 校验满足其一即可。**`secret` 只在本机直接访问时返回**——经 Cloudflare 隧道（带 `cf-*` 头）的请求拿不到它；它也会在启动日志里打一行。
 
 轮换密钥（只允许本机 + 当前密钥）：
 

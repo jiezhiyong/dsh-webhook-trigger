@@ -207,7 +207,8 @@ window.__ModuleLoader__.load({
           h('span', { style: styles.hint },
             publicUrl === ''
               ? `未配置固定域名时公网地址是随机的 trycloudflare 域名，每次重启都会变；上面是本机地址，公网地址见插件日志或执行 curl ${localUrl} 查看。`
-              : `本机地址（调试/鉴权检查）：${localUrl}；签名密钥不在此显示，用 curl ${localUrl} 查看。`),
+              : `本机地址（调试/鉴权检查）：${localUrl}。地址默认不带密钥：在发送方集成里填 Secret 走签名校验即可；'
+                + '想用带 token 的地址，用 curl ${localUrl} 取返回里的 webhookUrl 直接粘贴。`),
         ),
         h('div', { style: styles.row },
           h('span', { style: styles.label }, '新会话工作区 (cwd)'),

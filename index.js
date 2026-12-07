@@ -560,7 +560,12 @@ export function apply(ctx, config) {
       listenerError: state.listenerError === '' ? undefined : state.listenerError,
       secretSource: state.secretSource,
     }
-    if (isLocalRequest(request) && state.secret !== '') body.secret = state.secret
+    if (isLocalRequest(request) && state.secret !== '') {
+      body.secret = state.secret
+      // Ready-to-paste sender URL; only local callers see it, because it embeds the secret.
+      const base = body.publicUrl !== '' ? body.publicUrl : body.localUrl
+      if (base !== '') body.webhookUrl = `${base}?token=${encodeURIComponent(state.secret)}`
+    }
     return body
   }
 
@@ -633,8 +638,8 @@ export function apply(ctx, config) {
       state.tunnel = 'running'
       state.tunnelAttempts = 0
       ctx.logger.info(`webhook-trigger: 公网地址 ${state.publicUrl} —— 填入发送方的 webhook URL`)
-      if (state.secretSource !== 'config' && state.secret !== '') {
-        ctx.logger.info(`webhook-trigger: 签名密钥 ${state.secret} —— 填入发送方的签名密钥`)
+      if (state.secret !== '') {
+        ctx.logger.info(`webhook-trigger: 完整地址（含密钥，可直接粘贴）${state.publicUrl}?token=${encodeURIComponent(state.secret)}`)
       }
     }
     const scan = (chunk) => {
