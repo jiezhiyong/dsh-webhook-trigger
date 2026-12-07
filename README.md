@@ -1,5 +1,7 @@
 # dsh-webhook-trigger
 
+![Sentry 告警进入本地端点后自动开启排查会话](docs/preview.svg)
+
 接收 webhook 消息，并为每条通过过滤的消息**自动开一个新会话**去处理。
 
 - Sentry 告警 → 按 `troubleshoot` 技能做全链路排查
@@ -106,3 +108,13 @@ MIT
 - [ ] 安全扫描：无硬编码密钥（密钥运行时生成、存凭据存储）；唯一子进程是本地 `cloudflared`，固定参数、无 shell、不下载执行代码
 
 给仓库加 `dsh-plugin` topic 会被自动索引；声明了仓库后，星标 / fork / 许可证会从 GitHub 自动同步。
+
+## 开发与测试
+
+```bash
+pnpm install
+pnpm test        # node --test，覆盖 payload 解析、模板渲染、去重键、配置归一化
+```
+
+`test/plugin.test.js` 里保留了真实 Sentry 旧版 Webhooks 插件（扁平 `id`/`message`/`url`）和内嵌
+集成（`data.issue`）两种 payload 的样本，改动解析逻辑时先跑它。

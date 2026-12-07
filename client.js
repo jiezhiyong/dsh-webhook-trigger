@@ -21,6 +21,7 @@ window.__ModuleLoader__.load({
       { key: 'tunnelName', label: '隧道名 (tunnelName)', hint: '填 cloudflared tunnel list 里的 NAME，例如 dsh-webhook。插件会自己执行 cloudflared tunnel token 取回凭据并写盘，不需要你手动重定向。' },
       { key: 'tunnelTokenFile', label: 'token 存放路径 (tunnelTokenFile)', hint: '留空则用 ~/.cloudflared/<隧道名>.token；一般不用填。' },
       { key: 'path', label: '路径 (path)', hint: 'webhook 接收路径，默认 /webhook。' },
+      { key: 'maxPerHour', label: '每小时上限 (maxPerHour)', hint: '一小时内最多触发多少个会话，超出的请求直接 429；填 0 表示不限。' },
     ]
 
     const MANUAL = '__manual__'
@@ -100,6 +101,20 @@ window.__ModuleLoader__.load({
         }
       }, [remote])
       return { items, error }
+    }
+
+    /** Read the running instance's live status; the Host allows this only from loopback pages. */
+    function useLiveStatus(pathValue) {
+      const [status, setStatus] = React.useState(null)
+      React.useEffect(() => {
+        const controller = new AbortController()
+        fetch(`http://127.0.0.1:45871${pathValue}`, { signal: controller.signal })
+          .then(response => (response.ok ? response.json() : null))
+          .then(value => { if (!controller.signal.aborted) setStatus(value) })
+          .catch(() => { if (!controller.signal.aborted) setStatus(null) })
+        return () => controller.abort()
+      }, [pathValue])
+      return status
     }
 
     function RowConfigForm(props) {
@@ -191,24 +206,28 @@ window.__ModuleLoader__.load({
       return h('div', { style: styles.wrap },
         h('div', { style: styles.row },
           h('span', { style: styles.label }, '接收地址（填给发送方）'),
-          publicUrl === ''
+          h('input', {
+            style: styles.input,
+            readOnly: true,
+            value: effectiveUrl,
+            onFocus: event => event.target.select(),
+          }),
+          liveStatus !== null && liveStatus.webhookUrl !== undefined
             ? h('input', {
               style: styles.input,
               readOnly: true,
-              value: localUrl,
+              value: liveStatus.webhookUrl,
               onFocus: event => event.target.select(),
             })
-            : h('input', {
-              style: styles.input,
-              readOnly: true,
-              value: publicUrl,
-              onFocus: event => event.target.select(),
-            }),
+            : null,
           h('span', { style: styles.hint },
-            publicUrl === ''
-              ? `未配置固定域名时公网地址是随机的 trycloudflare 域名，每次重启都会变；上面是本机地址，公网地址见插件日志或执行 curl ${localUrl} 查看。`
-              : `本机地址（调试/鉴权检查）：${localUrl}。地址默认不带密钥：在发送方集成里填 Secret 走签名校验即可；'
-                + '想用带 token 的地址，用 curl ${localUrl} 取返回里的 webhookUrl 直接粘贴。`),
+            liveStatus === null
+              ? `读不到运行状态（本机端点未响应，端口可能不是 45871）。本机地址：${localUrl}`
+              : `隧道 ${liveStatus.tunnel ?? '?'} · ${liveStatus.tunnelMode ?? '?'} · 最近一小时已触发 `
+                + `${liveStatus.acceptedLastHour ?? 0}/${liveStatus.maxPerHour ?? '∞'} 个会话。`
+                + (liveStatus.webhookUrl === undefined
+                  ? '第二行是「地址 + 密钥」的完整形式；取不到密钥时用 curl 本机地址查看。'
+                  : '第二行已含 ?token=，可直接粘贴；也可以只填第一行 + 在发送方填 Secret 走签名校验。')),
         ),
         h('div', { style: styles.row },
           h('span', { style: styles.label }, '新会话工作区 (cwd)'),

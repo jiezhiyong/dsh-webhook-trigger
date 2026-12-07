@@ -25,6 +25,9 @@ import z from '@deepseek-ai/schemastery'
 /** Services that must exist before this plugin activates. */
 export const inject = ['schedule', 'credentials']
 
+/** Pure helpers exported for the test suite. */
+export { asTaskTitle, buildPrompt, dedupeKey, pickIssue, renderTemplate, resolveOptions }
+
 /** Package name, used as the owner scope of this plugin's credential records. */
 const OWNER = 'dsh-webhook-trigger'
 
@@ -76,6 +79,7 @@ export const Config = z.object({
   actions: z.array(z.string()).default([]).volatile().description('只接受这些 action；空表示全部'),
   projects: z.array(z.string()).default([]).volatile().description('只接受这些项目；空表示全部'),
   cooldownMinutes: z.natural().max(1440).default(30).volatile().description('同一 issue 的去重窗口（分钟）'),
+  maxPerHour: z.natural().max(500).default(10).volatile().description('每小时最多触发多少个会话；0 表示不限'),
   extraInstruction: z.string().default('').volatile().description('附加到 prompt 末尾的要求'),
   promptTemplate: z.string().default(DEFAULT_PROMPT_TEMPLATE).volatile().description('发给新会话的指令模板'),
   tunnel: z.boolean().default(true).volatile().description('是否启动 cloudflared 隧道'),
@@ -175,6 +179,18 @@ function readBody(request) {
  */
 const CLOUDFLARE_HEADERS = ['cf-ray', 'cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host']
 
+/**
+ * The Origin of a page served from this machine, or `''`. Such a page may read the health
+ * payload (including the secret); a remote page receives no CORS header, so its browser
+ * refuses to expose the response even if the request reaches this listener.
+ */
+const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/
+
+function loopbackOrigin(request) {
+  const origin = request.headers.origin
+  return typeof origin === 'string' && LOOPBACK_ORIGIN.test(origin) ? origin : ''
+}
+
 /** True when a request looks like it came straight from this machine. */
 function isLocalRequest(request) {
   return !CLOUDFLARE_HEADERS.some(header => request.headers[header] !== undefined)
@@ -189,25 +205,49 @@ function hasValidSignature(secret, rawBody, header) {
   return timingSafeEqual(Buffer.from(given, 'utf8'), Buffer.from(expected, 'utf8'))
 }
 
-/** Extract the fields an instruction may use, without depending on one payload shape. */
+/** Narrow a value to a plain object, or an empty object. */
+function asObject(value) {
+  return value !== null && typeof value === 'object' ? value : {}
+}
+
+/**
+ * Extract the fields an instruction may use.
+ *
+ * Sentry sends at least two shapes: the internal-integration form with
+ * `data.issue`/`data.event`, and the legacy Webhooks plugin form with a flat
+ * `id`/`message`/`url`/`event`. Both are read here, plus arbitrary senders that
+ * happen to use similar keys.
+ */
 function pickIssue(payload) {
-  const body = payload !== null && typeof payload === 'object' ? payload : {}
-  const data = body.data !== null && typeof body.data === 'object' ? body.data : {}
-  const issue = data.issue !== null && typeof data.issue === 'object' ? data.issue : {}
-  const event = data.event !== null && typeof data.event === 'object' ? data.event : {}
-  const project = issue.project !== null && typeof issue.project === 'object' ? issue.project : {}
-  const issueId = issue.id ?? event.issue_id ?? body.issue_id ?? ''
-  const shortId = issue.shortId ?? issue.short_id ?? ''
+  const body = asObject(payload)
+  const data = asObject(body.data)
+  const issue = asObject(data.issue ?? body.issue)
+  const event = asObject(data.event ?? body.event)
+  const logentry = asObject(event.logentry)
+  const project = asObject(issue.project)
+  const issueId = issue.id ?? event.issue_id ?? body.issue_id ?? body.id ?? ''
+  const shortId = issue.shortId ?? issue.short_id ?? body.short_id ?? ''
   return {
     action: asString(body.action, ''),
     issueId: String(issueId),
     shortId: asString(shortId, ''),
-    title: asString(issue.title, ''),
-    culprit: asString(issue.culprit, ''),
-    url: asString(issue.permalink, asString(issue.web_url, asString(event.web_url, ''))),
-    project: asString(asString(project.slug, asString(project.name, '')), asString(data.project, '')),
-    environment: asString(event.environment, asString(issue.environment, '')),
-    level: asString(event.level, asString(issue.level, '')),
+    title: asString(issue.title, '')
+      || asString(body.message, '')
+      || asString(logentry.formatted, '')
+      || asString(event.message, ''),
+    culprit: asString(issue.culprit, '') || asString(body.culprit, ''),
+    url: asString(issue.permalink, '')
+      || asString(issue.web_url, '')
+      || asString(body.url, '')
+      || asString(event.web_url, ''),
+    project: asString(project.slug, '')
+      || asString(project.name, '')
+      || asString(body.project_slug, '')
+      || asString(body.project_name, '')
+      || asString(body.project, '')
+      || asString(data.project, ''),
+    environment: asString(event.environment, '') || asString(issue.environment, ''),
+    level: asString(event.level, '') || asString(issue.level, '') || asString(body.level, ''),
   }
 }
 
@@ -300,9 +340,25 @@ function buildPrompt(issue, options, rawBody, payload) {
   return lines.join('\n')
 }
 
+/**
+ * Identity used for de-duplication. A message without any stable identity falls back to a
+ * digest of its body, so unrelated anonymous messages do not collapse into one key.
+ */
+function dedupeKey(issue, rawBody) {
+  if (issue.issueId !== '') return issue.issueId
+  if (issue.shortId !== '' || issue.title !== '') return `${issue.shortId}|${issue.title}`
+  return `body:${createHash('sha256').update(rawBody, 'utf8').digest('hex').slice(0, 16)}`
+}
+
 /** Clamp a task title to the Schedule limit. */
 function asTaskTitle(issue) {
-  const label = issue.shortId !== '' ? issue.shortId : issue.title
+  const label = issue.shortId !== ''
+    ? issue.shortId
+    : issue.title !== ''
+      ? issue.title
+      : issue.issueId !== ''
+        ? `#${issue.issueId}`
+        : ''
   const raw = `Webhook：${label === '' ? '未命名消息' : label}`
   return [...raw].length <= 120 ? raw : [...raw].slice(0, 120).join('')
 }
@@ -327,6 +383,7 @@ function resolveOptions(config) {
     actions: asStringArray(read('actions')),
     projects: asStringArray(read('projects')),
     cooldownMinutes: asInteger(read('cooldownMinutes'), 30, 0, 1440),
+    maxPerHour: asInteger(read('maxPerHour'), 10, 0, 500),
     extraInstruction: asString(read('extraInstruction'), ''),
     promptTemplate: asString(read('promptTemplate'), ''),
     tunnel: read('tunnel') !== false,
@@ -355,6 +412,8 @@ export function apply(ctx, config) {
   // read them fresh instead of reusing the activation-time snapshot.
   const live = () => resolveOptions(config)
   const recentAlerts = new Map()
+  /** Timestamps of accepted messages inside the rate window. */
+  const acceptedTimes = []
   const timers = new Set()
   /** Runtime facts the health response and the configuration page report. */
   const state = {
@@ -475,6 +534,11 @@ export function apply(ctx, config) {
     return fetched
   }
 
+  /** Drop accepted-message timestamps older than the rate window. */
+  const pruneAccepted = (now) => {
+    while (acceptedTimes.length > 0 && now - acceptedTimes[0] > 60 * 60 * 1000) acceptedTimes.shift()
+  }
+
   /** Forget alert keys whose cooldown elapsed. */
   const pruneRecent = (now, cooldownMinutes) => {
     for (const [key, at] of recentAlerts) {
@@ -516,17 +580,18 @@ export function apply(ctx, config) {
         return { admitted: false, reason: `project "${issue.project}" not in the configured projects` }
       }
     }
-    let key = issue.issueId !== '' ? issue.issueId : `${issue.shortId}|${issue.title}`
-    if (issue.issueId === '' && issue.shortId === '' && issue.title === '') {
-      // 没有稳定身份的消息：用 body 摘要去重，避免把所有匿名消息都算成同一个 issue。
-      key = `body:${createHash('sha256').update(rawBody, 'utf8').digest('hex').slice(0, 16)}`
-    }
+    const key = dedupeKey(issue, rawBody)
     const now = Date.now()
     pruneRecent(now, current.cooldownMinutes)
+    pruneAccepted(now)
+    if (current.maxPerHour > 0 && acceptedTimes.length >= current.maxPerHour) {
+      return { admitted: false, limited: true, reason: `每小时最多 ${current.maxPerHour} 个会话，已用满` }
+    }
     if (current.cooldownMinutes > 0 && recentAlerts.has(key)) {
       return { admitted: false, reason: `issue deduplicated within ${current.cooldownMinutes} minutes` }
     }
     if (current.cooldownMinutes > 0) recentAlerts.set(key, now)
+    acceptedTimes.push(now)
     return { admitted: true, reason: '' }
   }
 
@@ -543,6 +608,12 @@ export function apply(ctx, config) {
 
   /** Report the addresses, and the generated secret only to local callers. */
   const health = (request) => {
+    const origin = loopbackOrigin(request)
+    // A request that declares a foreign Origin never receives the secret, even when it
+    // reaches the listener directly: only local callers and local pages may read it.
+    const foreignOrigin = typeof request.headers.origin === 'string'
+      && request.headers.origin !== ''
+      && origin === ''
     const current = live()
     const publicUrl = state.tunnelMode === 'named' && current.publicHostname !== ''
       ? `${current.publicHostname}${current.path}`
@@ -559,8 +630,10 @@ export function apply(ctx, config) {
       listening: state.listening,
       listenerError: state.listenerError === '' ? undefined : state.listenerError,
       secretSource: state.secretSource,
+      acceptedLastHour: acceptedTimes.length,
+      maxPerHour: current.maxPerHour,
     }
-    if (isLocalRequest(request) && state.secret !== '') {
+    if (!foreignOrigin && (origin !== '' || isLocalRequest(request)) && state.secret !== '') {
       body.secret = state.secret
       // Ready-to-paste sender URL; only local callers see it, because it embeds the secret.
       const base = body.publicUrl !== '' ? body.publicUrl : body.localUrl
@@ -692,6 +765,11 @@ export function apply(ctx, config) {
       return
     }
     if (request.method === 'GET' || request.method === 'HEAD') {
+      const origin = loopbackOrigin(request)
+      if (origin !== '') {
+        response.setHeader('access-control-allow-origin', origin)
+        response.setHeader('vary', 'Origin')
+      }
       respond(response, 200, health(request))
       return
     }
@@ -748,6 +826,11 @@ export function apply(ctx, config) {
     const issue = pickIssue(payload)
     const decision = admit(issue, payload, rawBody)
     if (!decision.admitted) {
+      if (decision.limited === true) {
+        ctx.logger.warn(`webhook-trigger: 触发过于频繁，已拒绝（${decision.reason}）`)
+        respond(response, 429, { ok: false, error: 'rate_limited', reason: decision.reason })
+        return
+      }
       ctx.logger.info(`webhook-trigger: ignored message (${decision.reason})`)
       respond(response, 202, { ok: true, started: false, reason: decision.reason })
       return
