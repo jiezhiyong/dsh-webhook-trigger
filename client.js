@@ -235,7 +235,7 @@ window.__ModuleLoader__.load({
                 + `${liveStatus.acceptedLastHour ?? 0}/${liveStatus.maxPerHour ?? '∞'} 个会话。`
                 + (liveStatus.webhookUrl !== undefined
                   ? '第二行已含 ?token=，可直接粘贴；也可以只填第一行 + 在发送方填 Secret 走签名校验。'
-                  : `页面拿不到密钥（桌面版页面来源是 file://），用 curl ${localUrl} 取 webhookUrl。`)),
+                  : `这个页面来源读不到密钥（只有纯 file:// 页面会这样），用 curl ${localUrl} 取 webhookUrl。`)),
         ),
         h('div', { style: styles.row },
           h('span', { style: styles.label }, '新会话工作区 (cwd)'),

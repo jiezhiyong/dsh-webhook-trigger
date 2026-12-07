@@ -184,7 +184,7 @@ const CLOUDFLARE_HEADERS = ['cf-ray', 'cf-connecting-ip', 'x-forwarded-for', 'x-
  * payload (including the secret); a remote page receives no CORS header, so its browser
  * refuses to expose the response even if the request reaches this listener.
  */
-const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/
+const LOOPBACK_ORIGIN = /^(https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?|dsh-app:\/\/[a-z0-9.-]*)$/i
 
 function loopbackOrigin(request) {
   const origin = request.headers.origin
